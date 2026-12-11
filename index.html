@@ -1615,6 +1615,7 @@
           nickname: nick,
           buildingName: `${nick}的公寓`,
           avatarUrl: fbUser.photoURL || DEFAULT_AVATARS[0].url,
+          friendCode: deriveStableFriendCode(fbUser.uid),
           role: 'user',
           isBanned: false,
           settings: { bgmVol: 0.35, sfxVol: 0.55, defaultVisibility: 'public', allowFriendReq: true, allowStay: true },
@@ -1851,6 +1852,7 @@
         }
         this.startFriendshipsListener();
         this.startRoomsListener();
+        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
         return true;
       } catch (e) {
         return false;
@@ -2986,6 +2988,57 @@
   }
   function getUser(id) {
     return state.users.find(u => u.id === id) || { id, nickname: '未知玩家' };
+  }
+
+  // 獨立短好友碼（1 碼大寫英文＋6 碼數字，例：K482913），完全不動底層 28 碼 Firebase UID
+  function deriveStableFriendCode(uidStr) {
+    const s = String(uidStr || 'guest');
+    let h1 = 2166136261 >>> 0;
+    let h2 = 5381 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+      h2 = (((h2 << 5) + h2) ^ ch) >>> 0;
+    }
+    const letter = String.fromCharCode(65 + (h1 % 26));
+    const num = String(h2 % 1000000).padStart(6, '0');
+    return `${letter}${num}`;
+  }
+
+  function getUserFriendCode(u) {
+    if (!u) return '';
+    if (u.friendCode && /^[A-Z]\d{6}$/.test(String(u.friendCode).trim().toUpperCase())) {
+      return String(u.friendCode).trim().toUpperCase();
+    }
+    return deriveStableFriendCode(u.id);
+  }
+
+  function generateUniqueFriendCode(forUid) {
+    const used = new Set(
+      (state.users || [])
+        .filter(x => x && x.id !== forUid && x.friendCode)
+        .map(x => String(x.friendCode).trim().toUpperCase())
+    );
+    let candidate = deriveStableFriendCode(forUid);
+    let salt = 1;
+    while (used.has(candidate) && salt < 50) {
+      candidate = deriveStableFriendCode(`${forUid}#${salt}`);
+      salt++;
+    }
+    return candidate;
+  }
+
+  function ensureOwnFriendCodeSaved() {
+    if (state.isGuest || !state.currentUserId) return;
+    const me = getCurrentUser();
+    if (!me) return;
+    if (!me.friendCode || !/^[A-Z]\d{6}$/.test(String(me.friendCode).trim().toUpperCase())) {
+      me.friendCode = generateUniqueFriendCode(me.id);
+      saveLocalStateOnly();
+      if (CloudBackend.enabled) {
+        CloudBackend.patchCloudDoc('profiles', me.id, { friendCode: me.friendCode });
+      }
+    }
   }
   function getChar(id) {
     return state.characters.find(c => c.id === id) || null;
@@ -7561,6 +7614,7 @@
     if (!myRooms.length) { showToast('請先建立樓層'); return; }
     decRoomsSnapshot = JSON.stringify(state.rooms);
     decDirty = false;
+    decTab = 'cover';
     decRoomId = roomId || myRooms[0].id;
     decSelectedItemId = null;
     refreshDecorateRoomSelect();
@@ -7695,9 +7749,9 @@
         <div class="card" style="display:flex;flex-direction:column;gap:10px;">
           <div style="background:#F8F0E5;border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">
             <div style="font-weight:800;font-size:13px;color:var(--wood-dark);">權限</div>
-            <label class="row-between" style="font-size:13px;cursor:pointer;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="dec-allow-friend-stay" type="checkbox" ${room.allowFriendStay === true ? 'checked' : ''} style="width:16px;height:16px;accent-color:var(--wood-mid);cursor:pointer;flex-shrink:0;">
               <span>開放好友進駐此樓層</span>
-              <input id="dec-allow-friend-stay" type="checkbox" ${room.allowFriendStay === true ? 'checked' : ''}>
             </label>
           </div>
           <div style="font-weight:800;font-size:13px;">目前房內角色槽（${room.slots.length}/4）</div>
@@ -8060,7 +8114,7 @@
       const searchMatches = qNorm
         ? state.users.filter(u => u.id !== me && !u.isBanned && !blockedIds.has(u.id) && (
             (u.nickname || '').toLowerCase().includes(qNorm) ||
-            (u.id || '').toLowerCase().includes(qNorm)
+            getUserFriendCode(u).toLowerCase().includes(qNorm)
           ))
         : [];
 
@@ -8071,7 +8125,7 @@
       const body = document.getElementById('friends-body');
       body.innerHTML = `
         <div class="card" style="display:flex;gap:8px;">
-          <input id="fr-search-inp" class="field-input" placeholder="輸入玩家暱稱或帳號 ID 搜尋..." value="${esc(query)}">
+          <input id="fr-search-inp" class="field-input" placeholder="輸入玩家暱稱或短好友碼（例：A123456）..." value="${esc(query)}">
           <button id="fr-search-btn" class="btn-primary" style="white-space:nowrap;">搜尋</button>
         </div>
 
@@ -8083,7 +8137,7 @@
               const isPend = state.friendships.some(f => f.status === 'pending' && ((f.userA === me && f.userB === u.id) || (f.userB === me && f.userA === u.id)));
               return `
                 <div class="row-between" style="background:#F8F0E5;padding:8px 10px;border-radius:12px;gap:6px;">
-                  ${renderUserBadge(u, isFriend ? '已是好友・可進駐' : '非好友・可參觀但無法進駐')}
+                  ${renderUserBadge(u, esc(u.buildingName || `${u.nickname}的小樓`))}
                   <div style="display:flex;gap:5px;flex-shrink:0;align-items:center;">
                     <button class="btn-soft fr-visit" data-uid="${u.id}" style="padding:5px 9px;font-size:12px;">參觀</button>
                     ${isFriend
@@ -8125,7 +8179,7 @@
             const u = getUser(otherId);
             return `
               <div class="row-between" style="background:#F8F0E5;padding:10px 12px;border-radius:14px;flex-wrap:wrap;">
-                ${renderUserBadge(u, '可串門子・免審核進駐空槽')}
+                ${renderUserBadge(u, esc(u.buildingName || `${u.nickname}的小樓`))}
                 <div style="display:flex;gap:5px;flex-shrink:0;">
                   <button class="btn-primary fr-visit" data-uid="${otherId}" style="padding:6px 11px;font-size:12px;box-shadow:none;">去串門子</button>
                   <button class="btn-danger fr-remove" data-fid="${f.id}" data-name="${esc(u.nickname)}" style="padding:6px 9px;font-size:11px;">刪除</button>
@@ -8138,12 +8192,12 @@
 
         ${otherPlayers.length ? `
           <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-            <strong style="font-size:14px;">🌐 其他玩家（非好友無法進駐）</strong>
+            <strong style="font-size:14px;">🌐 其他玩家</strong>
             ${otherPlayers.map(u => {
               const isPend = state.friendships.some(f => f.status === 'pending' && ((f.userA === me && f.userB === u.id) || (f.userB === me && f.userA === u.id)));
               return `
                 <div class="row-between" style="background:#F8F0E5;padding:8px 10px;border-radius:12px;gap:6px;">
-                  ${renderUserBadge(u, '非好友・可參觀但無法進駐')}
+                  ${renderUserBadge(u, esc(u.buildingName || `${u.nickname}的小樓`))}
                   <div style="display:flex;gap:5px;flex-shrink:0;align-items:center;">
                     <button class="btn-soft fr-visit" data-uid="${u.id}" style="padding:5px 9px;font-size:12px;">參觀</button>
                     ${isPend
@@ -8824,8 +8878,8 @@
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <strong style="font-size:15px;">帳號資訊</strong>
             ${u ? `
-              <code id="set-uid-code" style="font-size:11.5px;background:#F3E6D3;color:#5A3B2D;padding:2px 7px;border-radius:7px;user-select:all;">ID：${esc(u.id)}</code>
-              <button id="set-copy-uid" type="button" class="btn-soft" style="padding:2px 8px;font-size:11px;">📋 複製 ID</button>
+              <code id="set-uid-code" style="font-size:12px;font-weight:800;letter-spacing:0.06em;background:#F3E6D3;color:#5A3B2D;padding:2px 8px;border-radius:7px;user-select:all;">好友碼：${esc(getUserFriendCode(u))}</code>
+              <button id="set-copy-uid" type="button" class="btn-soft" style="padding:2px 8px;font-size:11px;">📋 複製好友碼</button>
             ` : ''}
           </div>
           ${u ? `<span class="pill sage">${u.role==='admin'?'管理員':'玩家'}</span>` : `<span class="pill">訪客</span>`}
@@ -8866,9 +8920,9 @@
         <div class="card" style="display:flex;flex-direction:column;gap:8px;">
           <strong style="font-size:14px;">🔒 隱私設定</strong>
 
-          <label class="row-between" style="font-size:13px;cursor:pointer;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input id="set-allow-fr" type="checkbox" ${u.settings.allowFriendReq!==false?'checked':''} style="width:16px;height:16px;accent-color:var(--wood-mid);cursor:pointer;flex-shrink:0;">
             <span>接受其他玩家的好友申請</span>
-            <input id="set-allow-fr" type="checkbox" ${u.settings.allowFriendReq!==false?'checked':''}>
           </label>
         </div>
       ` : ''}
@@ -8936,7 +8990,8 @@
       const copyUidBtn = document.getElementById('set-copy-uid');
       if (copyUidBtn) copyUidBtn.addEventListener('click', () => {
         AudioEngine.sfx('click');
-        copyTextFallback(u.id, '已複製帳號 ID，可貼給好友搜尋加好友！');
+        const code = getUserFriendCode(u);
+        copyTextFallback(code, `已複製短好友碼 ${code}，可貼給好友搜尋加好友！`);
       });
       const admBtn = document.getElementById('set-open-admin');
       if (admBtn) admBtn.addEventListener('click', openAdminScreen);
@@ -10155,33 +10210,54 @@
     if (btn.classList.contains('spinning')) return;
     btn.classList.add('spinning');
     AudioEngine.sfx('click');
+    const getLiveSnapshotSig = () => JSON.stringify({
+      users: (state.users || []).map(x => [x.id, x.nickname, x.buildingName, x.avatarUrl, x.friendCode, x.isBanned]),
+      friendships: (state.friendships || []).map(x => [x.id, x.userA, x.userB, x.status, x.updatedAt]).sort(),
+      characters: (state.characters || []).map(x => [x.id, x.name, x.updatedAt, x.isHidden, x.isPublic]),
+      rooms: (state.rooms || []).map(x => [x.id, x.name, x.wallStyle, x.floorStyle, x.frameStyle, x.allowFriendStay, (x.items || []).length, x.slots]),
+      spots: (state.spots || []).map(x => [x.id, x.wallAssetId, x.floorAssetId, x.presences]),
+      scenarios: (state.scenarios || []).map(x => [x.id, x.title, x.updatedAt, x.isHidden]),
+      sessions: (state.sessions || []).map(x => [x.id, x.playedAt, x.updatedAt, x.isHidden]),
+      assets: (state.customAssets || []).map(x => [x.id, x.name, x.category, x.updatedAt])
+    });
     try {
+      const beforeSig = getLiveSnapshotSig();
       if (CloudBackend.enabled) {
-        await CloudBackend.syncAllFromCloud();
+        const ok = await CloudBackend.syncAllFromCloud();
+        if (!ok) {
+          showToast('刷新失敗，請稍候嘗試');
+          return;
+        }
       }
       sanitizeLegacyAssetsInState();
       enforceSpotDefaults();
       applyCustomAssetsRegistry();
       if (typeof updateNavBadges === 'function') updateNavBadges();
 
+      const afterSig = getLiveSnapshotSig();
+      const hasChanges = beforeSig !== afterSig;
+
       // 依目前所在頁面即時重繪，不跳回登入畫面也不覆蓋現有玩家資料
-      if (document.getElementById('screen-friends').classList.contains('active')) {
+      const isActive = (id) => { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); };
+      if (isActive('screen-friends')) {
         if (typeof window._refreshFriendsView === 'function') window._refreshFriendsView();
-      } else if (document.getElementById('screen-map').classList.contains('active')) {
+      } else if (isActive('screen-map')) {
         openMapScreen();
-      } else if (document.getElementById('screen-spot').classList.contains('active')) {
+      } else if (isActive('screen-spot')) {
         if (typeof renderSpot === 'function') renderSpot();
-      } else if (document.getElementById('screen-settings').classList.contains('active')) {
+      } else if (isActive('screen-settings')) {
         openSettingsScreen();
-      } else if (document.getElementById('screen-char-card').classList.contains('active') && currentCardCharId) {
+      } else if (isActive('screen-card') && currentCardCharId) {
         openCharCard(currentCardCharId, false, cardReturnTarget);
-      } else if (!SCREEN_IDS.some(sid => document.getElementById(sid).classList.contains('active'))) {
+      } else if (isActive('screen-skills') && currentCardCharId) {
+        openSkillsScreen(currentCardCharId);
+      } else if (!SCREEN_IDS.some(sid => isActive(sid))) {
         renderMainFloors();
       }
       AudioEngine.sfx('save');
-      showToast('已即時同步最新資料！');
+      showToast(hasChanges ? '已刷新最新狀態' : '已顯示最新狀態');
     } catch (e) {
-      showToast('刷新失敗，請稍後再試');
+      showToast('刷新失敗，請稍候嘗試');
     } finally {
       setTimeout(() => btn.classList.remove('spinning'), 350);
     }
