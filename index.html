@@ -8090,6 +8090,7 @@
   function openFriendsScreen() {
     markFriendRequestsRead();
     let currentFriendsQuery = '';
+    let showAdminOtherPlayers = false;
     const renderUserBadge = (u, subText = '') => `
       <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
         <img src="${u.avatarUrl || DEFAULT_AVATARS[0].url}" alt="${esc(u.nickname)}" style="width:38px;height:38px;border-radius:50%;object-fit:cover;border:2px solid #FFFBF4;box-shadow:var(--shadow-card);flex-shrink:0;">
@@ -8151,7 +8152,7 @@
               `;
             }).join('')}
           </div>
-        ` : ''}
+        ` : (qNorm ? `<div class="card muted" style="font-size:13px;">找不到符合「${esc(query.trim())}」的玩家</div>` : '')}
 
         ${pending.length ? `
           <div class="card" style="display:flex;flex-direction:column;gap:8px;">
@@ -8190,10 +8191,13 @@
           }).join('')}
         </div>
 
-        ${otherPlayers.length ? `
+        ${isAdmin() && otherPlayers.length ? `
           <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-            <strong style="font-size:14px;">🌐 其他玩家</strong>
-            ${otherPlayers.map(u => {
+            <button type="button" id="fr-toggle-others" class="row-between" style="width:100%;background:transparent;border:none;padding:0;cursor:pointer;text-align:left;">
+              <strong style="font-size:14px;color:var(--ink);">🌐 其他玩家（管理員檢視・${otherPlayers.length}）</strong>
+              <span class="pill" style="font-size:11px;">${showAdminOtherPlayers ? '收起 ▴' : '展開 ▾'}</span>
+            </button>
+            ${showAdminOtherPlayers ? otherPlayers.map(u => {
               const isPend = state.friendships.some(f => f.status === 'pending' && ((f.userA === me && f.userB === u.id) || (f.userB === me && f.userA === u.id)));
               return `
                 <div class="row-between" style="background:#F8F0E5;padding:8px 10px;border-radius:12px;gap:6px;">
@@ -8207,7 +8211,7 @@
                   </div>
                 </div>
               `;
-            }).join('')}
+            }).join('') : ''}
           </div>
         ` : ''}
 
@@ -8234,6 +8238,14 @@
       document.getElementById('fr-search-inp').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') renderFriends(document.getElementById('fr-search-inp').value);
       });
+      const toggleOthersBtn = document.getElementById('fr-toggle-others');
+      if (toggleOthersBtn) {
+        toggleOthersBtn.addEventListener('click', () => {
+          showAdminOtherPlayers = !showAdminOtherPlayers;
+          AudioEngine.sfx('click');
+          renderFriends(query);
+        });
+      }
       body.querySelectorAll('.fr-visit').forEach(b => b.addEventListener('click', () => {
         AudioEngine.sfx('open');
         state.viewingUserId = b.dataset.uid;
