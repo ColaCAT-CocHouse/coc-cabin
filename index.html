@@ -1022,11 +1022,11 @@
   }
   .map-node.selected .node-art {
     filter:
-      drop-shadow(2.5px 0 0 rgba(255, 186, 56, 0.78))
-      drop-shadow(-2.5px 0 0 rgba(255, 186, 56, 0.78))
-      drop-shadow(0 2.5px 0 rgba(255, 186, 56, 0.78))
-      drop-shadow(0 -2.5px 0 rgba(255, 186, 56, 0.78))
-      drop-shadow(0 0 8px rgba(255, 174, 42, 0.62));
+      drop-shadow(2.5px 0 0 rgba(255, 255, 255, 0.82))
+      drop-shadow(-2.5px 0 0 rgba(255, 255, 255, 0.82))
+      drop-shadow(0 2.5px 0 rgba(255, 255, 255, 0.82))
+      drop-shadow(0 -2.5px 0 rgba(255, 255, 255, 0.82))
+      drop-shadow(0 0 8px rgba(255, 255, 255, 0.65));
   }
   .map-node.locked {
     filter: grayscale(0.55) saturate(0.75);
@@ -1037,9 +1037,20 @@
     opacity: 0.96;
   }
   .map-node .map-new-badge {
-    top: 2%;
-    right: 2%;
+    bottom: 94%;
+    top: auto;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 6px;
+    font-size: 9.5px;
+    line-height: 1;
+    white-space: nowrap;
     z-index: 6;
+    pointer-events: none;
   }
 
   .swatch {
@@ -6214,20 +6225,41 @@
     }
   }
 
-  // 啟動／雲端同步時自動清理「自己擁有的角色同時出現在多間房間」的舊殘留重複資料（採原子寫入）
+  // 啟動／雲端同步時自動清理殘留的「同一角色同時出現在多間房間」重複資料（含自己角色與自己房間內的舊好友角色殘留）
   async function dedupeOwnCharacterRoomSlots() {
     if (!state.currentUserId || state.isGuest || CloudBackend.roomWriteBusy > 0) return;
-    const myCharIds = new Set(state.characters.filter(c => c.ownerId === state.currentUserId).map(c => c.id));
-    if (!myCharIds.size) return;
+    const charById = new Map(state.characters.map(c => [c.id, c]));
+    const roomsByChar = new Map();
+    state.rooms.forEach(r => {
+      if (!Array.isArray(r.slots)) return;
+      r.slots.forEach(s => {
+        if (!s || !s.charId) return;
+        if (!roomsByChar.has(s.charId)) roomsByChar.set(s.charId, []);
+        const list = roomsByChar.get(s.charId);
+        if (!list.includes(r)) list.push(r);
+      });
+    });
     const removals = [];
-    myCharIds.forEach(cid => {
-      const hostingRooms = state.rooms.filter(r => Array.isArray(r.slots) && r.slots.some(s => s.charId === cid));
+    roomsByChar.forEach((hostingRooms, cid) => {
       if (hostingRooms.length <= 1) return;
-      // 優先保留最後更新的房間，若無時間戳則保留自己房間或第一間
-      const sorted = [...hostingRooms].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const ch = charById.get(cid);
+      const isMyChar = !!(ch && ch.ownerId === state.currentUserId);
+      const hasMyRoom = hostingRooms.some(r => r.ownerId === state.currentUserId);
+      // 僅處理：1) 自己擁有的角色、或 2) 出現在自己房間內的重複好友角色（不越權修改無關兩人的房間）
+      if (!isMyChar && !hasMyRoom) return;
+      // 保留規則：優先保留 updatedAt 最新者；若無時間戳或平手，優先保留角色擁有者自己的房間
+      const sorted = [...hostingRooms].sort((a, b) => {
+        const diff = (b.updatedAt || 0) - (a.updatedAt || 0);
+        if (diff !== 0) return diff;
+        const aOwn = ch && a.ownerId === ch.ownerId ? 1 : 0;
+        const bOwn = ch && b.ownerId === ch.ownerId ? 1 : 0;
+        return bOwn - aOwn;
+      });
       const keepRoom = sorted[0];
       hostingRooms.forEach(r => {
         if (r.id === keepRoom.id) return;
+        // 若非自己角色，僅清理自己名下房間內的殘留（避免誤刪好友自己房間）
+        if (!isMyChar && r.ownerId !== state.currentUserId) return;
         removals.push({ roomId: r.id, cid });
       });
     });
@@ -6242,6 +6274,7 @@
         if (rm && res && res.ok) rm.slots = res.slots;
       }));
       saveLocalStateOnly();
+      if (typeof renderMainFloors === 'function') renderMainFloors();
     } finally {
       CloudBackend.roomWriteBusy = Math.max(0, CloudBackend.roomWriteBusy - 1);
     }
