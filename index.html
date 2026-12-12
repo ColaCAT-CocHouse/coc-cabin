@@ -1663,6 +1663,7 @@
 
     friendshipsUnsub: null,
     roomsUnsub: null,
+    spotsUnsub: null,
 
     startFriendshipsListener() {
       if (!this.enabled || !this.db || this.friendshipsUnsub) return;
@@ -1709,6 +1710,63 @@
       if (this.roomsUnsub) {
         try { this.roomsUnsub(); } catch (e) {}
         this.roomsUnsub = null;
+      }
+      if (this.spotsUnsub) {
+        try { this.spotsUnsub(); } catch (e) {}
+        this.spotsUnsub = null;
+      }
+    },
+
+    // 即時監聽 spots 集合（管理員開關公共空間、更換壁紙地板或清空在場名單時即時同步，關閉時平滑導出一般玩家不卡資料）
+    startSpotsListener() {
+      if (!this.enabled || !this.db || this.spotsUnsub) return;
+      try {
+        this.spotsUnsub = this.db.collection('spots').onSnapshot((snap) => {
+          if (!snap || snap.empty) return;
+          const cloudMap = new Map(snap.docs.map(d => [d.id, { id: d.id, ...d.data() }]));
+          let changed = false;
+          state.spots = state.spots.map(localSp => {
+            const cloudSp = cloudMap.get(localSp.id);
+            if (!cloudSp) return localSp;
+            const prevOpen = !!localSp.isOpen;
+            const prevWall = localSp.wallAssetId || '';
+            const prevFloor = localSp.floorAssetId || '';
+            const nextSp = {
+              ...localSp,
+              ...cloudSp,
+              decorations: Array.isArray(cloudSp.decorations) ? cloudSp.decorations : (localSp.decorations || []),
+              presences: Array.isArray(cloudSp.presences) ? cloudSp.presences : (localSp.presences || [])
+            };
+            if (prevOpen !== !!nextSp.isOpen || prevWall !== (nextSp.wallAssetId || '') || prevFloor !== (nextSp.floorAssetId || '')) {
+              changed = true;
+            }
+            return nextSp;
+          });
+          if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
+          saveLocalStateOnly();
+
+          // 若一般玩家正身處剛被管理員關閉的公共空間，立即安全離開並導回外出地圖，避免卡畫面或殘留資料
+          const spotEl = document.getElementById('screen-spot');
+          const inSpot = !!(spotEl && spotEl.classList.contains('active'));
+          if (inSpot && typeof currentSpotId !== 'undefined' && currentSpotId) {
+            const activeSp = state.spots.find(s => s.id === currentSpotId);
+            if (activeSp && !activeSp.isOpen && !(typeof isAdmin === 'function' && isAdmin())) {
+              if (typeof RealtimeHub !== 'undefined') RealtimeHub.leaveSpot();
+              if (typeof openMapScreen === 'function') openMapScreen();
+              showToast(`「${activeSp.name}」目前已由管理員暫時關閉，已帶你返回外出地圖`);
+              return;
+            }
+            if (changed && typeof renderSpot === 'function') renderSpot();
+          }
+          const mapEl = document.getElementById('screen-map');
+          if (changed && mapEl && mapEl.classList.contains('active') && typeof openMapScreen === 'function') {
+            openMapScreen();
+          }
+        }, (err) => {
+          console.warn('[CloudBackend.spotsListener]', err);
+        });
+      } catch (e) {
+        console.warn('[CloudBackend.startSpotsListener]', e);
       }
     },
 
@@ -1895,6 +1953,7 @@
         }
         this.startFriendshipsListener();
         this.startRoomsListener();
+        this.startSpotsListener();
         if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
         return true;
       } catch (e) {
@@ -2611,8 +2670,8 @@
           decorations: [],
           presences: []
         },
-        { id: 'sp_park', key: 'park', name: '橡樹公園', icon: '🌳', x: 46, y: 74, isOpen: false,
-          desc: '陽光灑落的繪本風小公園，籌備規劃中，敬請期待後續開放！',
+        { id: 'sp_park', key: 'park', name: '橡樹公園', icon: '🌳', x: 46, y: 74, isOpen: true,
+          desc: '陽光灑落的繪本風小公園，歡迎帶上調查員來這裡散步、聊天與拍照留念！',
           wallStyle: 'sage_diamond',
           decorations: [],
           presences: []
@@ -2707,7 +2766,19 @@
         sp.icon = '🏬';
         sp.desc = '匯聚各式奇異商店與咖啡館的環形商場，籌備規劃中，敬請期待後續開放！';
       }
-      sp.isOpen = (sp.id === 'sp_library');
+      if (sp.id === 'sp_park') {
+        sp.desc = '陽光灑落的繪本風小公園，歡迎帶上調查員來這裡散步、聊天與拍照留念！';
+      }
+      // 若已由管理員於後台手動設定過開放狀態，則完全尊重雲端設定；否則套用預設（圖書館與公園開放）
+      if (sp.adminControlledOpen !== true) {
+        sp.isOpen = (sp.id === 'sp_library' || sp.id === 'sp_park');
+      } else {
+        sp.isOpen = !!sp.isOpen;
+      }
+      // 關閉中的空間不保留殘留在場名單
+      if (!sp.isOpen && Array.isArray(sp.presences) && sp.presences.length > 0) {
+        sp.presences = [];
+      }
     });
   }
   enforceSpotDefaults();
@@ -3721,6 +3792,14 @@
       } else if (msg.type === 'chat' && msg.text) {
         // 僅於即時互動框顯示文字，不在角色頭上顯示文字氣泡
         this.pushFeed(`${msg.charName || '訪客'}：${msg.text}`);
+      } else if (msg.type === 'spot_closed') {
+        if (!(typeof isAdmin === 'function' && isAdmin())) {
+          this.leaveSpot();
+          const sp = state.spots.find(s => s.key === msg.spotKey || s.id === msg.spotId);
+          if (sp) { sp.isOpen = false; sp.presences = []; }
+          if (typeof openMapScreen === 'function') openMapScreen();
+          showToast(`「${sp ? sp.name : '此公共空間'}」目前已由管理員暫時關閉，已帶你返回外出地圖`);
+        }
       }
     },
 
@@ -6064,11 +6143,10 @@
 
   let lastSnapshotFileHandle = null;
 
-  // 快速快照截圖（排除右上角按鈕與角色頭頂選中箭頭，彈出預覽與跨平台儲存）
-  function captureCleanRoomSnapshot(room) {
-    if (!room) return;
-    const ctrl = sceneControllers.get('floor_' + room.id);
-    if (!ctrl) { showToast('房間畫面尚未就緒，請稍後再試'); return; }
+  // 快速快照截圖（支援公寓房間與公共空間，排除右上角按鈕與角色頭頂選中箭頭）
+  function captureCleanSceneSnapshot(sceneKey, displayName = '快照', modalTitle = '📸 快照預覽') {
+    const ctrl = sceneControllers.get(sceneKey);
+    if (!ctrl) { showToast('畫面尚未就緒，請稍後再試'); return; }
     AudioEngine.sfx('click');
     const dpr = 2;
     const snapCv = document.createElement('canvas');
@@ -6091,11 +6169,11 @@
       showToast('截圖失敗（圖片跨網域限制），請使用裝置螢幕截圖');
       return;
     }
-    const safeRoomName = (room.name || '房間').replace(/[\\/:*?"<>|]/g, '_');
-    const filename = `探索者公寓_${safeRoomName}_${Date.now()}.png`;
+    const safeSceneName = (displayName || '房間').replace(/[\\/:*?"<>|]/g, '_');
+    const filename = `探索者公寓_${safeSceneName}_${Date.now()}.png`;
 
     openModal(`
-      <h3 style="margin:0 0 8px;">📸 房間快照預覽</h3>
+      <h3 style="margin:0 0 8px;">${esc(modalTitle)}</h3>
       <p class="muted" style="margin:0 0 10px;font-size:12px;">已自動隱藏右上角按鈕與選中箭頭，點擊儲存即可直接下載至相簿或電腦資料夾。</p>
       <div style="background:#F3E6D8;border-radius:12px;padding:6px;margin-bottom:12px;">
         <img src="${dataUrl}" alt="房間快照" style="width:100%;display:block;border-radius:8px;box-shadow:0 2px 8px rgba(74,49,35,0.16);">
@@ -6140,12 +6218,17 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
-        showToast(isMobile ? '📸 已儲存房間快照至相簿／下載資料夾！' : '📸 已下載房間快照 PNG！');
+        showToast(isMobile ? '📸 已儲存快照至相簿／下載資料夾！' : '📸 已下載快照 PNG！');
       } catch (err) {
         if (err && err.name === 'AbortError') return;
         showToast('儲存失敗，請長按預覽圖直接儲存照片');
       }
     });
+  }
+
+  function captureCleanRoomSnapshot(room) {
+    if (!room) return;
+    captureCleanSceneSnapshot('floor_' + room.id, room.name || '房間', '📸 房間快照預覽');
   }
 
   // 格式化角色所在房間名稱：加上房主玩家暱稱（玩家暱稱・房間名稱）
@@ -8578,7 +8661,9 @@
           <div style="font-size:13px;line-height:1.55;color:var(--ink-soft);">${esc(sp.desc)}</div>
           ${sp.isOpen
             ? `<button id="btn-go-spot" class="btn-primary" style="width:100%;">✨ 立即前往 ${esc(sp.name)}</button>`
-            : `<button class="btn-soft" disabled style="width:100%;opacity:0.6;">尚未開放</button>`
+            : (isAdmin()
+                ? `<button id="btn-go-spot" class="btn-soft" style="width:100%;border:1.5px dashed var(--wood);color:var(--wood-dark);">🔧 管理員測試進入 ${esc(sp.name)}（目前對外關閉）</button>`
+                : `<button class="btn-soft" disabled style="width:100%;opacity:0.6;">尚未開放</button>`)
           }
         </div>
       `;
@@ -8607,12 +8692,24 @@
   let libSort = 'recent'; // recent | count
 
   function openSpotScreen(spotId, focusScenarioId = null) {
-    currentSpotId = spotId;
-    libSelectedScenarioId = focusScenarioId;
     const sp = state.spots.find(s => s.id === spotId);
     if (!sp) return;
+    if (!sp.isOpen && !isAdmin()) {
+      showToast(`「${sp.name}」目前尚未開放`);
+      openMapScreen();
+      return;
+    }
+    currentSpotId = spotId;
+    libSelectedScenarioId = focusScenarioId;
     if (sp.key === 'library') markLibraryRead();
-    RealtimeHub.joinSpot(sp.key);
+    // 若為管理員進入關閉中的測試空間，僅啟用本機互動不寫入公開在場名單，避免殘留資料
+    if (sp.isOpen) {
+      RealtimeHub.joinSpot(sp.key);
+    } else {
+      RealtimeHub.leaveSpot();
+      RealtimeHub.activeSpotKey = sp.key;
+      RealtimeHub.liveFeed = [];
+    }
     document.getElementById('spot-header-title').textContent = `${sp.icon} ${sp.name}`;
     renderSpot();
     showScreen('screen-spot');
@@ -8638,8 +8735,15 @@
     }
 
     body.innerHTML = `
+      ${!sp.isOpen && isAdmin() ? `
+        <div class="card hide-in-photo" style="background:#FFF4DC;border:1.5px solid #E2B866;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:12px;font-weight:800;color:#7A5114;">🔧 管理員測試模式：此公共空間目前對一般玩家關閉中</span>
+          <button id="btn-spot-back-admin" class="btn-soft" style="padding:4px 9px;font-size:11.5px;">返回管理員後台</button>
+        </div>
+      ` : ''}
       <div class="card" style="padding:8px;">
-        <div class="room-canvas-wrap" style="border-radius:14px;">
+        <div class="room-canvas-wrap" style="border-radius:14px;position:relative;">
+          <button id="btn-spot-snap" class="floor-quick-btn hide-in-photo" title="快速快照截圖" style="position:absolute;top:8px;right:8px;z-index:6;">📸 快照</button>
           <canvas id="spot-canvas"></canvas>
         </div>
         <div class="row-between hide-in-photo" style="margin-top:8px;padding:0 4px;flex-wrap:wrap;">
@@ -8693,6 +8797,16 @@
       showNames: true,
       isRealtimeSpot: true,
       onOpenCharCard: (cid) => openCharCard(cid, false, { screen: 'spot', spotId: sp.id, scenarioId: libSelectedScenarioId })
+    });
+
+    const backAdminBtn = document.getElementById('btn-spot-back-admin');
+    if (backAdminBtn) backAdminBtn.addEventListener('click', () => {
+      RealtimeHub.leaveSpot();
+      openAdminScreen();
+    });
+    const spotSnapBtn = document.getElementById('btn-spot-snap');
+    if (spotSnapBtn) spotSnapBtn.addEventListener('click', () => {
+      captureCleanSceneSnapshot('spot_' + sp.id, sp.name || '公共空間', `📸 ${sp.name || '公共空間'}快照預覽`);
     });
 
     const m8Toggle = document.getElementById('btn-toggle-m8');
@@ -9658,7 +9772,7 @@
 
       <div class="card" style="display:flex;flex-direction:column;gap:10px;border:1.5px solid #D9C3A8;background:#FFFBF5;">
         <div class="row-between" style="flex-wrap:wrap;gap:6px;">
-          <strong style="font-size:14px;">🏛️ 公共空間壁紙與地板管理</strong>
+          <strong style="font-size:14px;">🏛️ 公共空間開放控制、壁紙與地板管理</strong>
           <span class="muted" style="font-size:11px;">壁紙建議 720×276 比例（如 1440×552）、地板建議 720×84 比例（如 1440×168）</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -9697,17 +9811,26 @@
               <div class="muted" style="font-size:12px;font-weight:700;">已上傳地板（${floorList.length} 款）：</div>
               ${renderTexGrid(floorList, '尚未上傳任何公共空間地板。', '4 / 1')}
             </div>
-            <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
-              <div class="muted" style="font-size:12px;font-weight:700;">各公共空間目前套用設定：</div>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+              <div class="muted" style="font-size:12px;font-weight:700;">各公共空間開放狀態與外觀設定（關閉時會自動清空場內殘留名單並導出一般玩家，管理員仍可隨時進入測試）：</div>
               ${state.spots.map(sp => `
-                <div class="row-between" style="background:#F8F0E5;border-radius:12px;padding:8px 10px;gap:8px;flex-wrap:wrap;">
-                  <span style="font-size:13px;font-weight:700;min-width:110px;">${sp.icon || '📍'} ${esc(sp.name)}</span>
-                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:1;justify-content:flex-end;">
-                    <select class="field-input adm-spot-wall-select" data-spid="${sp.id}" style="padding:4px 8px;font-size:12px;width:auto;min-width:130px;">
+                <div style="background:#F8F0E5;border-radius:12px;padding:9px 10px;display:flex;flex-direction:column;gap:7px;">
+                  <div class="row-between" style="gap:6px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span style="font-size:13px;font-weight:800;">${sp.icon || '📍'} ${esc(sp.name)}</span>
+                      <span class="pill ${sp.isOpen ? 'sage' : ''}" style="font-size:11px;">${sp.isOpen ? '🟢 開放中' : '🔒 已關閉'}</span>
+                    </div>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      <button class="${sp.isOpen ? 'btn-danger' : 'btn-sage'} adm-spot-toggle-open" data-spid="${sp.id}" style="padding:4px 10px;font-size:11.5px;box-shadow:none;">${sp.isOpen ? '🔒 關閉空間' : '🟢 開放空間'}</button>
+                      <button class="btn-soft adm-spot-enter-test" data-spid="${sp.id}" style="padding:4px 10px;font-size:11.5px;">🚪 ${sp.isOpen ? '直接進入' : '測試進入'}</button>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <select class="field-input adm-spot-wall-select" data-spid="${sp.id}" style="padding:4px 8px;font-size:12px;flex:1;min-width:120px;">
                       <option value="">壁紙：預設</option>
                       ${wallList.map(w => `<option value="${w.id}" ${sp.wallAssetId === w.id ? 'selected' : ''}>壁紙：${esc(w.name)}</option>`).join('')}
                     </select>
-                    <select class="field-input adm-spot-floor-select" data-spid="${sp.id}" style="padding:4px 8px;font-size:12px;width:auto;min-width:130px;">
+                    <select class="field-input adm-spot-floor-select" data-spid="${sp.id}" style="padding:4px 8px;font-size:12px;flex:1;min-width:120px;">
                       <option value="">地板：預設</option>
                       ${floorList.map(fl => `<option value="${fl.id}" ${sp.floorAssetId === fl.id ? 'selected' : ''}>地板：${esc(fl.name)}</option>`).join('')}
                     </select>
@@ -10307,17 +10430,29 @@
     body.querySelectorAll('.adm-spot-tex-del').forEach(b => b.addEventListener('click', () => {
       const aid = b.dataset.id, cat = b.dataset.cat, aname = b.dataset.name;
       const label = cat === 'spot_floor' ? '地板' : '壁紙';
-      openConfirm(`確定要刪除公共空間${label}「${aname}」嗎？正在使用此${label}的公共空間將恢復為預設樣式。`, async () => {
+      openModal(`
+        <h3 style="margin:0 0 8px;color:var(--danger);">確認刪除公共空間${label}？</h3>
+        <p class="muted" style="margin:0 0 12px;">確定要刪除公共空間${label}「<strong>${esc(aname)}</strong>」嗎？正在使用此${label}的公共空間將恢復為預設樣式。</p>
+        <div class="row-between">
+          <button id="dtex-cancel" class="btn-soft">取消</button>
+          <button id="dtex-ok" class="btn-danger">確認刪除</button>
+        </div>
+      `);
+      document.getElementById('dtex-cancel').addEventListener('click', closeModal);
+      document.getElementById('dtex-ok').addEventListener('click', async () => {
+        const okBtn = document.getElementById('dtex-ok');
+        if (okBtn) okBtn.disabled = true;
         state.customAssets = state.customAssets.filter(a => a.id !== aid);
         const field = cat === 'spot_floor' ? 'floorAssetId' : 'wallAssetId';
         const affectedSpots = state.spots.filter(sp => sp[field] === aid);
         affectedSpots.forEach(sp => { sp[field] = ''; });
-        saveState();
+        saveLocalStateOnly();
         await CloudBackend.deleteCloudRow('custom_assets', aid);
         for (const sp of affectedSpots) {
           await CloudBackend.patchCloudDoc('spots', sp.id, { [field]: '' });
         }
         AudioEngine.sfx('click');
+        closeModal();
         showToast(`已刪除${label}「${aname}」`);
         openAdminScreen();
       });
@@ -10340,6 +10475,43 @@
       });
       AudioEngine.sfx('save');
       showToast(`已更新「${sp.name}」的壁紙與地板設定！`);
+    }));
+
+    body.querySelectorAll('.adm-spot-toggle-open').forEach(b => b.addEventListener('click', async () => {
+      const sp = state.spots.find(s => s.id === b.dataset.spid);
+      if (!sp) return;
+      b.disabled = true;
+      const nextOpen = !sp.isOpen;
+      sp.isOpen = nextOpen;
+      sp.adminControlledOpen = true;
+      const patch = {
+        id: sp.id,
+        key: sp.key,
+        name: sp.name,
+        isOpen: nextOpen,
+        adminControlledOpen: true,
+        updatedAt: Date.now()
+      };
+      if (!nextOpen) {
+        // 關閉空間時同步清空在場名單並通知即時通道，避免殘留角色顯示或卡資料
+        sp.presences = [];
+        patch.presences = [];
+        if (typeof RealtimeHub !== 'undefined') {
+          RealtimeHub.broadcast({ type: 'spot_closed', tabId: RealtimeHub.tabId, spotKey: sp.key, spotId: sp.id });
+        }
+      }
+      saveLocalStateOnly();
+      await CloudBackend.patchCloudDoc('spots', sp.id, patch);
+      AudioEngine.sfx('save');
+      showToast(nextOpen ? `已對外開放「${sp.name}」！` : `已關閉「${sp.name}」（已清空場內名單，管理員仍可測試進入）`);
+      openAdminScreen();
+    }));
+
+    body.querySelectorAll('.adm-spot-enter-test').forEach(b => b.addEventListener('click', () => {
+      const sp = state.spots.find(s => s.id === b.dataset.spid);
+      if (!sp) return;
+      AudioEngine.sfx('open');
+      openSpotScreen(sp.id);
     }));
 
     body.querySelectorAll('.adm-jump-target').forEach(b => b.addEventListener('click', () => {
