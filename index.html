@@ -3320,6 +3320,57 @@
   }
 
   // 共用：新增或編輯跑團紀錄視窗（圖書館與角色卡共用相同規格；角色卡模式支援選擇是否同步上傳至圖書館）
+  const FALLBACK_SCENARIO_TAGS = ['現代', '密室', '秘密HO', '雙人', '懸疑'];
+
+  // 動態統計圖書館所有公開劇本中最常被使用的前 5 個標籤（不足 5 個時以預設常見標籤補齊）
+  function getTopScenarioTags(limit = 5) {
+    const counts = new Map();
+    (state.scenarios || []).forEach(sc => {
+      if (!sc || sc.isHidden || !Array.isArray(sc.tags)) return;
+      sc.tags.forEach(raw => {
+        const t = String(raw || '').trim();
+        if (!t) return;
+        counts.set(t, (counts.get(t) || 0) + 1);
+      });
+    });
+    const ranked = Array.from(counts.entries())
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0], 'zh-Hant'))
+      .map(entry => entry[0])
+      .slice(0, limit);
+    for (const fb of FALLBACK_SCENARIO_TAGS) {
+      if (ranked.length >= limit) break;
+      if (!ranked.includes(fb)) ranked.push(fb);
+    }
+    return ranked;
+  }
+
+  function renderQuickTagChipsHtml(targetInputId) {
+    const topTags = getTopScenarioTags(5);
+    return `
+      <div class="quick-tag-row" data-target="${esc(targetInputId)}" style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;">
+        <span class="muted" style="font-size:11px;">熱門標籤：</span>
+        ${topTags.map(t => `<button type="button" class="btn-soft quick-tag-chip" data-tag="${esc(t)}" data-target="${esc(targetInputId)}" style="padding:2px 8px;font-size:11px;border-radius:999px;">＋${esc(t)}</button>`).join('')}
+      </div>
+    `;
+  }
+
+  function bindQuickTagChips(targetInputId) {
+    const inp = document.getElementById(targetInputId);
+    if (!inp) return;
+    document.querySelectorAll(`.quick-tag-chip[data-target="${targetInputId}"]`).forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tag = btn.dataset.tag;
+        const parts = inp.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        if (!parts.includes(tag)) {
+          parts.push(tag);
+          inp.value = parts.join(', ');
+        }
+        AudioEngine.sfx('click');
+        inp.focus();
+      });
+    });
+  }
+
   function openSessionEditorModal(opts = {}) {
     const {
       existingSe = null,
@@ -3424,16 +3475,10 @@
             </select>
             <div id="nse-new-sc-fields" style="display:${!initScId ? 'flex' : 'none'};flex-direction:column;gap:6px;">
               <input id="nse-sc-title" class="field-input" value="${esc(initScTitle)}" placeholder="劇本名稱（必填）" style="font-size:12.5px;">
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <input id="nse-sc-author" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.author || '') : '')}" placeholder="劇本作者（選填）" style="flex:1;min-width:110px;font-size:12px;padding:6px 9px;">
-                <input id="nse-sc-ruleset" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.ruleset || 'COC 7 版') : 'COC 7 版')}" placeholder="規則版本" style="width:105px;font-size:12px;padding:6px 9px;">
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <input id="nse-sc-players" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.players || '') : '')}" placeholder="建議人數（例：2–4 人）" style="flex:1;min-width:110px;font-size:12px;padding:6px 9px;">
-                <input id="nse-sc-duration" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.duration || '') : '')}" placeholder="時長（例：3–5 小時）" style="flex:1;min-width:110px;font-size:12px;padding:6px 9px;">
-              </div>
-              <input id="nse-sc-tags" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta && Array.isArray(existingSe.scenarioMeta.tags) ? existingSe.scenarioMeta.tags.join(', ') : '')}" placeholder="標籤（以逗號分隔，例：現代, 密室, 懸疑）" style="font-size:12px;padding:6px 9px;">
-              <textarea id="nse-sc-summary" class="field-textarea" placeholder="劇本簡介（無劇透，選填）" style="min-height:54px;font-size:12px;">${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.summary || '') : '')}</textarea>
+              <input id="nse-sc-author" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.author || '') : '')}" placeholder="作者" style="font-size:12.5px;">
+              <input id="nse-sc-tags" class="field-input" value="${esc(existingSe && existingSe.scenarioMeta && Array.isArray(existingSe.scenarioMeta.tags) ? existingSe.scenarioMeta.tags.join(', ') : '')}" placeholder="標籤（以逗號分隔，例：現代, 秘密HO）" style="font-size:12.5px;">
+              ${renderQuickTagChipsHtml('nse-sc-tags')}
+              <textarea id="nse-sc-summary" class="field-textarea" placeholder="劇本簡介（無劇透）" style="min-height:54px;font-size:12.5px;">${esc(existingSe && existingSe.scenarioMeta ? (existingSe.scenarioMeta.summary || '') : '')}</textarea>
             </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
               <input id="nse-sync-lib" type="checkbox" ${initSyncLib ? 'checked' : ''}>
@@ -3488,6 +3533,7 @@
         newScWrap.style.display = scSel.value === '__new__' ? 'flex' : 'none';
       });
     }
+    bindQuickTagChips('nse-sc-tags');
 
     const kpUidSel = document.getElementById('nse-kp-uid');
     const kpInp = document.getElementById('nse-kp');
@@ -3542,17 +3588,14 @@
             return;
           }
           const typedAuthor = (document.getElementById('nse-sc-author')?.value || '').trim() || '佚名';
-          const typedRuleset = (document.getElementById('nse-sc-ruleset')?.value || '').trim() || 'COC 7 版';
-          const typedPlayers = (document.getElementById('nse-sc-players')?.value || '').trim() || '2–4 人';
-          const typedDuration = (document.getElementById('nse-sc-duration')?.value || '').trim() || '3–5 小時';
+          const typedRuleset = 'COC 7 版';
+          const typedPlayers = '2–4 人';
+          const typedDuration = '3–5 小時';
           const typedTags = (document.getElementById('nse-sc-tags')?.value || '').split(/[,，]/).map(t => t.trim()).filter(Boolean);
           const typedSummary = (document.getElementById('nse-sc-summary')?.value || '').trim();
           finalScenarioTitle = typedTitle;
           finalScenarioMeta = {
             author: typedAuthor,
-            ruleset: typedRuleset,
-            players: typedPlayers,
-            duration: typedDuration,
             tags: typedTags,
             summary: typedSummary
           };
@@ -9155,7 +9198,8 @@
           <div style="display:flex;flex-direction:column;gap:8px;">
             <input id="nsc-title" class="field-input" placeholder="劇本名稱（必填）">
             <input id="nsc-author" class="field-input" placeholder="作者">
-            <input id="nsc-tags" class="field-input" placeholder="標籤（以逗號分隔，例：現代,秘密）">
+            <input id="nsc-tags" class="field-input" placeholder="標籤（以逗號分隔，例：現代, 秘密HO）">
+            ${renderQuickTagChipsHtml('nsc-tags')}
             <textarea id="nsc-sum" class="field-textarea" placeholder="劇本簡介（無劇透）"></textarea>
             <textarea id="nsc-sp" class="field-textarea" placeholder="劇透／KP 備註（預設隱藏折疊，可略過）"></textarea>
             <input id="nsc-url" class="field-input" placeholder="劇本出處外部連結（https://...）">
@@ -9165,6 +9209,7 @@
             </div>
           </div>
         `);
+        bindQuickTagChips('nsc-tags');
         document.getElementById('nsc-cancel').addEventListener('click', closeModal);
         document.getElementById('nsc-ok').addEventListener('click', () => {
           const title = document.getElementById('nsc-title').value.trim();
@@ -9202,7 +9247,8 @@
           <div style="display:flex;flex-direction:column;gap:8px;">
             <input id="esc-title" class="field-input" value="${esc(sc.title)}" placeholder="劇本名稱（必填）">
             <input id="esc-author" class="field-input" value="${esc(sc.author)}" placeholder="作者">
-            <input id="esc-tags" class="field-input" value="${esc((sc.tags||[]).join(', '))}" placeholder="標籤（逗號分隔）">
+            <input id="esc-tags" class="field-input" value="${esc((sc.tags||[]).join(', '))}" placeholder="標籤（以逗號分隔，例：現代, 秘密HO）">
+            ${renderQuickTagChipsHtml('esc-tags')}
             <textarea id="esc-sum" class="field-textarea" placeholder="劇本簡介">${esc(sc.summary)}</textarea>
             <textarea id="esc-sp" class="field-textarea" placeholder="劇透／KP 備註">${esc(sc.spoilerText || '')}</textarea>
             <input id="esc-url" class="field-input" value="${esc(sc.sourceUrl || '')}" placeholder="劇本出處外部連結（https://...）">
@@ -9212,6 +9258,7 @@
             </div>
           </div>
         `);
+        bindQuickTagChips('esc-tags');
         document.getElementById('esc-cancel').addEventListener('click', closeModal);
         document.getElementById('esc-ok').addEventListener('click', () => {
           const t = document.getElementById('esc-title').value.trim();
