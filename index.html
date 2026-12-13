@@ -3349,7 +3349,7 @@
     return `
       <div class="quick-tag-row" data-target="${esc(targetInputId)}" style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;">
         <span class="muted" style="font-size:11px;">熱門標籤：</span>
-        ${topTags.map(t => `<button type="button" class="btn-soft quick-tag-chip" data-tag="${esc(t)}" data-target="${esc(targetInputId)}" style="padding:2px 8px;font-size:11px;border-radius:999px;">＋${esc(t)}</button>`).join('')}
+        ${topTags.map(t => `<button type="button" class="btn-soft quick-tag-chip" data-tag="${esc(t)}" data-target="${esc(targetInputId)}" style="padding:2px 8px;font-size:11px;border-radius:999px;">#${esc(t)}</button>`).join('')}
       </div>
     `;
   }
