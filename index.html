@@ -11,6 +11,10 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="探索者公寓">
 <meta name="twitter:description" content=" ">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://securetoken.googleapis.com" crossorigin>
 <script src="https://cdn.jsdelivr.net/npm/firebase@10.14.1/firebase-app-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/firebase@10.14.1/firebase-auth-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/firebase@10.14.1/firebase-firestore-compat.js"></script>
@@ -1638,6 +1642,7 @@
       } catch (err) {
         // 手機或彈窗被阻擋時自動改用整頁跳轉選擇 Google 帳號
         if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
+          try { sessionStorage.setItem('coc_auth_redirect_pending', '1'); } catch (e) {}
           await this.auth.signInWithRedirect(provider);
           return null;
         }
@@ -1909,30 +1914,49 @@
       });
     },
 
-    async syncAllFromCloud() {
+    async _fetchCol(name) {
+      const snap = await this.db.collection(name).get();
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+
+    // 純雲端第一階段：先抓主畫面必備的 4 個集合（100% 雲端最新資料、零本機舊快取、零寫入鎖）
+    async syncCoreFromCloud() {
       if (!this.enabled || !this.db) return false;
       try {
-        const fetchCol = async (name) => {
-          const snap = await this.db.collection(name).get();
-          return snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        };
-        const [profiles, friendships, characters, rooms, spots, scenarios, sessions, reports, customAssets] = await Promise.all([
-          fetchCol('profiles'),
-          fetchCol('friendships'),
-          fetchCol('characters'),
-          fetchCol('rooms'),
-          fetchCol('spots'),
-          fetchCol('scenarios'),
-          fetchCol('sessions'),
-          fetchCol('reports'),
-          fetchCol('custom_assets')
+        const [profiles, characters, rooms, customAssets] = await Promise.all([
+          this._fetchCol('profiles'),
+          this._fetchCol('characters'),
+          this._fetchCol('rooms'),
+          this._fetchCol('custom_assets')
         ]);
-
         if (profiles.length) state.users = profiles;
-        state.friendships = friendships;
         if (characters.length) state.characters = characters;
         if (rooms.length) state.rooms = rooms;
+        if (customAssets.length) {
+          state.customAssets = customAssets.filter(a => a.isActive !== false);
+          applyCustomAssetsRegistry();
+        }
         if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
+        this.startRoomsListener();
+        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+
+    // 純雲端第二階段：進主頁後立刻補齊好友、公共空間、圖書館劇本與團錄（單次抓取、零輪詢、絕不碰房間與角色）
+    async syncSecondaryFromCloud() {
+      if (!this.enabled || !this.db) return false;
+      try {
+        const [friendships, spots, scenarios, sessions, reports] = await Promise.all([
+          this._fetchCol('friendships'),
+          this._fetchCol('spots'),
+          this._fetchCol('scenarios'),
+          this._fetchCol('sessions'),
+          this._fetchCol('reports')
+        ]);
+        state.friendships = friendships;
         if (spots.length) {
           const cloudMap = new Map(spots.map(s => [s.id, s]));
           state.spots = state.spots.map(localSp => {
@@ -1954,18 +1978,27 @@
         if (sessions.length) state.sessions = sessions;
         if (reports.length) state.reports = reports;
         if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
-        if (customAssets.length) {
-          state.customAssets = customAssets.filter(a => a.isActive !== false);
-          applyCustomAssetsRegistry();
-        }
         this.startFriendshipsListener();
-        this.startRoomsListener();
         this.startSpotsListener();
-        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
+        if (typeof updateNavBadges === 'function') updateNavBadges();
+        const isActive = (id) => { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); };
+        if (isActive('screen-friends') && typeof window._refreshFriendsView === 'function') window._refreshFriendsView();
+        else if (isActive('screen-map') && typeof openMapScreen === 'function') openMapScreen();
+        else if (isActive('screen-spot') && typeof renderSpot === 'function') renderSpot();
+        else if (isActive('screen-card') && typeof renderCharCard === 'function') renderCharCard();
         return true;
       } catch (e) {
         return false;
       }
+    },
+
+    async syncAllFromCloud() {
+      if (!this.enabled || !this.db) return false;
+      const [coreOk, secOk] = await Promise.all([
+        this.syncCoreFromCloud(),
+        this.syncSecondaryFromCloud()
+      ]);
+      return coreOk && secOk;
     },
 
     scheduleCloudPush() {
@@ -11029,7 +11062,7 @@
   document.getElementById('nav-decorate').addEventListener('click', () => { AudioEngine.sfx('open'); openDecorateScreen(); });
   document.getElementById('nav-map').addEventListener('click', () => { AudioEngine.sfx('open'); openMapScreen(); });
 
-  window.addEventListener('load', async () => {
+  const bootApp = async () => {
     Object.values(EMBEDDED_EXPRESSION_ASSETS).forEach(u => getCachedImage(u));
     loadRememberedEmail();
     CloudBackend.init();
@@ -11047,16 +11080,26 @@
 
     if (CloudBackend.enabled && CloudBackend.auth) {
       setAuthLoadingUI(true, '☁️ 正在確認登入狀態…');
-      try { await CloudBackend.auth.getRedirectResult(); } catch (e) {}
+      // 僅在剛執行過 Google 跳轉登入時才等待 getRedirectResult，平常開網頁直接省下一次網路往返
+      let redirectPending = false;
+      try {
+        redirectPending = sessionStorage.getItem('coc_auth_redirect_pending') === '1';
+        if (redirectPending) sessionStorage.removeItem('coc_auth_redirect_pending');
+      } catch (e) {}
+      if (redirectPending) {
+        try { await CloudBackend.auth.getRedirectResult(); } catch (e) {}
+      }
       let handled = false;
       CloudBackend.auth.onAuthStateChanged(async (fbUser) => {
         if (handled) return;
         handled = true;
         if (fbUser) {
-          setAuthLoadingUI(true, '☁️ 正在從雲端載入全部資料…');
+          setAuthLoadingUI(true, '☁️ 正在從雲端載入小屋與素材…');
+          // 同步啟動第二階段（好友／公共空間／圖書館／團錄），但主畫面只需等第一階段核心 4 集合完成即刻進入
+          const secPromise = CloudBackend.syncSecondaryFromCloud();
           const [isNew] = await Promise.all([
             CloudBackend.ensureProfileForAuthUser(fbUser),
-            CloudBackend.syncAllFromCloud()
+            CloudBackend.syncCoreFromCloud()
           ]);
           const user = state.users.find(u => u.id === fbUser.uid);
           if (user && user.isBanned) {
@@ -11069,6 +11112,7 @@
           state.currentUserId = fbUser.uid;
           state.isGuest = false;
           state.viewingUserId = fbUser.uid;
+          if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
           setAuthLoadingUI(false);
           if (isNew && !state.rooms.some(r => r.ownerId === fbUser.uid)) {
             state.rooms.push({
@@ -11083,6 +11127,7 @@
           }
           applyUserAudioSettings();
           backToMain();
+          void secPromise;
         } else {
           setAuthLoadingUI(false);
           showScreen('screen-auth');
@@ -11096,7 +11141,12 @@
     } else {
       showScreen('screen-auth');
     }
-  });
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootApp, { once: true });
+  } else {
+    bootApp();
+  }
 })();
 </script>
 </body>
