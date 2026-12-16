@@ -1902,30 +1902,52 @@
       });
     },
 
-    async syncAllFromCloud() {
+    async _fetchCol(name) {
+      const snap = await this.db.collection(name).get();
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+
+    // 第一階段核心同步：只抓進入主畫面必須的 4 個集合（大幅縮短登入等待，無額外常駐負擔）
+    async syncCoreFromCloud() {
       if (!this.enabled || !this.db) return false;
       try {
-        const fetchCol = async (name) => {
-          const snap = await this.db.collection(name).get();
-          return snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        };
-        const [profiles, friendships, characters, rooms, spots, scenarios, sessions, reports, customAssets] = await Promise.all([
-          fetchCol('profiles'),
-          fetchCol('friendships'),
-          fetchCol('characters'),
-          fetchCol('rooms'),
-          fetchCol('spots'),
-          fetchCol('scenarios'),
-          fetchCol('sessions'),
-          fetchCol('reports'),
-          fetchCol('custom_assets')
+        const [profiles, characters, rooms, customAssets] = await Promise.all([
+          this._fetchCol('profiles'),
+          this._fetchCol('characters'),
+          this._fetchCol('rooms'),
+          this._fetchCol('custom_assets')
         ]);
-
         if (profiles.length) state.users = profiles;
-        state.friendships = friendships;
         if (characters.length) state.characters = characters;
         if (rooms.length) state.rooms = rooms;
+        if (customAssets.length) {
+          state.customAssets = customAssets.filter(a => a.isActive !== false);
+          applyCustomAssetsRegistry();
+        }
         if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
+        saveLocalStateOnly();
+        this.startFriendshipsListener();
+        this.startRoomsListener();
+        this.startSpotsListener();
+        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+
+    // 第二階段背景同步：單次補抓好友、公共空間、圖書館劇本／團錄與檢舉（不卡登入、零輪詢）
+    async syncSecondaryFromCloud() {
+      if (!this.enabled || !this.db) return false;
+      try {
+        const [friendships, spots, scenarios, sessions, reports] = await Promise.all([
+          this._fetchCol('friendships'),
+          this._fetchCol('spots'),
+          this._fetchCol('scenarios'),
+          this._fetchCol('sessions'),
+          this._fetchCol('reports')
+        ]);
+        state.friendships = friendships;
         if (spots.length) {
           const cloudMap = new Map(spots.map(s => [s.id, s]));
           state.spots = state.spots.map(localSp => {
@@ -1947,18 +1969,27 @@
         if (sessions.length) state.sessions = sessions;
         if (reports.length) state.reports = reports;
         if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
-        if (customAssets.length) {
-          state.customAssets = customAssets.filter(a => a.isActive !== false);
-          applyCustomAssetsRegistry();
-        }
-        this.startFriendshipsListener();
-        this.startRoomsListener();
-        this.startSpotsListener();
-        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
+        saveLocalStateOnly();
+        if (typeof updateNavBadges === 'function') updateNavBadges();
+        // 若玩家剛好已點開對應子頁，無縫刷新該頁
+        const isActive = (id) => { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); };
+        if (isActive('screen-friends') && typeof window._refreshFriendsView === 'function') window._refreshFriendsView();
+        else if (isActive('screen-map') && typeof openMapScreen === 'function') openMapScreen();
+        else if (isActive('screen-spot') && typeof renderSpot === 'function') renderSpot();
+        else if (isActive('screen-card') && typeof renderCharCard === 'function') renderCharCard();
         return true;
       } catch (e) {
         return false;
       }
+    },
+
+    async syncAllFromCloud() {
+      if (!this.enabled || !this.db) return false;
+      const [coreOk, secOk] = await Promise.all([
+        this.syncCoreFromCloud(),
+        this.syncSecondaryFromCloud()
+      ]);
+      return coreOk && secOk;
     },
 
     scheduleCloudPush() {
@@ -5739,8 +5770,11 @@
       showToast('☁️ 正在開啟 Google 帳號選單...');
       const fbUser = await CloudBackend.signInWithGoogle();
       if (!fbUser) return; // redirecting
-      const isNew = await CloudBackend.ensureProfileForAuthUser(fbUser);
-      await CloudBackend.syncAllFromCloud();
+      const [isNew] = await Promise.all([
+        CloudBackend.ensureProfileForAuthUser(fbUser),
+        CloudBackend.syncCoreFromCloud()
+      ]);
+      CloudBackend.syncSecondaryFromCloud();
       const user = state.users.find(u => u.id === fbUser.uid);
       if (user && user.isBanned) {
         await CloudBackend.signOut();
@@ -5799,7 +5833,8 @@
         try {
           showToast('☁️ 正在連線雲端登入...');
           const authUser = await CloudBackend.signIn(email, pwd);
-          await CloudBackend.syncAllFromCloud();
+          await CloudBackend.syncCoreFromCloud();
+          CloudBackend.syncSecondaryFromCloud();
           const user = state.users.find(u => u.id === authUser.id);
           if (user && user.isBanned) {
             await CloudBackend.signOut();
@@ -5837,7 +5872,8 @@
         try {
           showToast('☁️ 正在建立雲端帳號...');
           const authUser = await CloudBackend.signUp(email, pwd, nick);
-          await CloudBackend.syncAllFromCloud();
+          await CloudBackend.syncCoreFromCloud();
+          CloudBackend.syncSecondaryFromCloud();
           const newUid = authUser.id;
           const firstRoom = {
             id: uid('r'), ownerId: newUid, floorIndex: 1, name: '第 1 層・我的第一間小屋',
@@ -11009,14 +11045,52 @@
     RealtimeHub.init();
     startRenderLoop();
     if (CloudBackend.enabled && CloudBackend.auth) {
-      try { await CloudBackend.auth.getRedirectResult(); } catch (e) {}
+      // 不阻塞啟動流程，避免每次開網頁多等一次 redirect 網路往返
+      CloudBackend.auth.getRedirectResult().catch(() => {});
       let handled = false;
       CloudBackend.auth.onAuthStateChanged(async (fbUser) => {
         if (handled) return;
         handled = true;
         if (fbUser) {
-          const isNew = await CloudBackend.ensureProfileForAuthUser(fbUser);
-          await CloudBackend.syncAllFromCloud();
+          const cachedUser = state.users.find(u => u.id === fbUser.uid);
+          const hasLocalCache = !!(cachedUser && !cachedUser.isBanned && state.rooms.some(r => r.ownerId === fbUser.uid));
+
+          if (hasLocalCache) {
+            // 已有本機快取：秒開主畫面，同時在背景執行單次核心＋次要同步（無額外輪詢、不增效能負擔）
+            state.currentUserId = fbUser.uid;
+            state.isGuest = false;
+            state.viewingUserId = fbUser.uid;
+            applyUserAudioSettings();
+            backToMain();
+
+            Promise.all([
+              CloudBackend.ensureProfileForAuthUser(fbUser),
+              CloudBackend.syncCoreFromCloud()
+            ]).then(async () => {
+              const liveUser = state.users.find(u => u.id === fbUser.uid);
+              if (liveUser && liveUser.isBanned) {
+                await CloudBackend.signOut();
+                showToast('此帳號目前已被管理員封鎖');
+                showScreen('screen-auth');
+                return;
+              }
+              applyUserAudioSettings();
+              const isMainVisible = !SCREEN_IDS.some(sid => {
+                const el = document.getElementById(sid);
+                return el && el.classList.contains('active');
+              });
+              if (isMainVisible) renderMainFloors();
+              else if (typeof renderTopBar === 'function') renderTopBar();
+              CloudBackend.syncSecondaryFromCloud();
+            }).catch(() => {});
+            return;
+          }
+
+          // 首次在此裝置登入（無快取）：平行抓核心資料，完成即刻進主頁，次要資料放背景補齊
+          const [isNew] = await Promise.all([
+            CloudBackend.ensureProfileForAuthUser(fbUser),
+            CloudBackend.syncCoreFromCloud()
+          ]);
           const user = state.users.find(u => u.id === fbUser.uid);
           if (user && user.isBanned) {
             await CloudBackend.signOut();
@@ -11027,6 +11101,7 @@
           state.currentUserId = fbUser.uid;
           state.isGuest = false;
           state.viewingUserId = fbUser.uid;
+          CloudBackend.syncSecondaryFromCloud();
           if (isNew && !state.rooms.some(r => r.ownerId === fbUser.uid)) {
             state.rooms.push({
               id: uid('r'), ownerId: fbUser.uid, floorIndex: 1, name: '第 1 層',
