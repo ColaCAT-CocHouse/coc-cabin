@@ -1390,8 +1390,7 @@
 
         <div id="auth-loading-box" style="display:none;flex-direction:column;align-items:center;gap:10px;padding:18px 8px;text-align:center;">
           <div style="width:28px;height:28px;border:3px solid #E6D7C3;border-top-color:var(--wood-mid);border-radius:50%;animation:spinRefresh 0.85s linear infinite;"></div>
-          <div id="auth-loading-text" style="font-size:13.5px;font-weight:700;color:var(--wood-dark);">☁️ 正在開啟你的探索者公寓…</div>
-          <div class="muted" style="font-size:11.5px;">首次同步完成後，之後每次開啟都會秒進主畫面</div>
+          <div id="auth-loading-text" style="font-size:13.5px;font-weight:700;color:var(--wood-dark);">☁️ 正在從雲端載入公寓資料…</div>
         </div>
 
         <div id="auth-controls-wrap" style="display:flex;flex-direction:column;gap:12px;">
@@ -1572,110 +1571,11 @@
     appId: '1:595018567313:web:d60ceefe1ca2a0e97fb930'
   };
 
-  // 本機大容量完整快取（IndexedDB，不受 localStorage 5MB 上限影響，可完整保留全部家具素材與角色，零常駐耗能）
-  const LocalCacheDB = {
-    dbName: 'coc_cabin_cache_v1',
-    storeName: 'snapshots',
-    _saveTimer: null,
-    _open() {
-      return new Promise((resolve) => {
-        if (typeof indexedDB === 'undefined') { resolve(null); return; }
-        let settled = false;
-        const timer = setTimeout(() => { if (!settled) { settled = true; resolve(null); } }, 1800);
-        try {
-          const req = indexedDB.open(this.dbName, 1);
-          req.onupgradeneeded = () => {
-            try {
-              const db = req.result;
-              if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
-            } catch (e) {}
-          };
-          req.onsuccess = () => {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(req.result); }
-          };
-          req.onerror = () => {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
-          };
-          req.onblocked = () => {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
-          };
-        } catch (e) {
-          if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
-        }
-      });
-    },
-    async load() {
-      const db = await this._open();
-      if (!db) return null;
-      return new Promise((resolve) => {
-        let settled = false;
-        const timer = setTimeout(() => { if (!settled) { settled = true; resolve(null); } }, 1800);
-        try {
-          const tx = db.transaction(this.storeName, 'readonly');
-          const req = tx.objectStore(this.storeName).get('latest');
-          req.onsuccess = () => {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(req.result || null); }
-          };
-          req.onerror = () => {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
-          };
-        } catch (e) {
-          if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
-        }
-      });
-    },
-    async saveNow(uid, stateObj) {
-      if (!uid || !stateObj) return;
-      const db = await this._open();
-      if (!db) return;
-      return new Promise((resolve) => {
-        try {
-          const tx = db.transaction(this.storeName, 'readwrite');
-          tx.objectStore(this.storeName).put({
-            savedUid: uid,
-            savedAt: Date.now(),
-            state: {
-              users: stateObj.users || [],
-              friendships: stateObj.friendships || [],
-              characters: stateObj.characters || [],
-              rooms: stateObj.rooms || [],
-              spots: stateObj.spots || [],
-              scenarios: stateObj.scenarios || [],
-              sessions: stateObj.sessions || [],
-              reports: stateObj.reports || [],
-              customAssets: stateObj.customAssets || [],
-              selectedCharId: stateObj.selectedCharId || null
-            }
-          }, 'latest');
-          tx.oncomplete = () => resolve(true);
-          tx.onerror = () => resolve(false);
-        } catch (e) {
-          resolve(false);
-        }
-      });
-    },
-    scheduleSave(uid, stateObj) {
-      if (!uid || !stateObj) return;
-      if (this._saveTimer) clearTimeout(this._saveTimer);
-      this._saveTimer = setTimeout(() => { this.saveNow(uid, stateObj); }, 400);
-    },
-    async clear() {
-      if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
-      const db = await this._open();
-      if (!db) return;
-      try {
-        const tx = db.transaction(this.storeName, 'readwrite');
-        tx.objectStore(this.storeName).delete('latest');
-      } catch (e) {}
-    }
-  };
-
   const CloudBackend = {
     app: null,
     auth: null,
     db: null,
     enabled: false,
-    hasSyncedFromCloud: false,
     syncTimer: null,
     rtUnsub: null,
 
@@ -1974,8 +1874,6 @@
 
     async signOut() {
       this.stopFriendshipsListener();
-      this.hasSyncedFromCloud = false;
-      LocalCacheDB.clear();
       if (!this.enabled || !this.auth) return;
       try { await this.auth.signOut(); } catch (e) {}
     },
@@ -2011,55 +1909,30 @@
       });
     },
 
-    async _fetchCol(name, timeoutMs = 15000) {
-      const snap = await Promise.race([
-        this.db.collection(name).get(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('fetch timeout: ' + name)), timeoutMs))
-      ]);
-      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    },
-
-    // 第一階段核心同步：只抓進入主畫面必須的 4 個集合（大幅縮短登入等待，無額外常駐負擔）
-    async syncCoreFromCloud() {
+    async syncAllFromCloud() {
       if (!this.enabled || !this.db) return false;
       try {
-        const [profiles, characters, rooms, customAssets] = await Promise.all([
-          this._fetchCol('profiles'),
-          this._fetchCol('characters'),
-          this._fetchCol('rooms'),
-          this._fetchCol('custom_assets')
+        const fetchCol = async (name) => {
+          const snap = await this.db.collection(name).get();
+          return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        };
+        const [profiles, friendships, characters, rooms, spots, scenarios, sessions, reports, customAssets] = await Promise.all([
+          fetchCol('profiles'),
+          fetchCol('friendships'),
+          fetchCol('characters'),
+          fetchCol('rooms'),
+          fetchCol('spots'),
+          fetchCol('scenarios'),
+          fetchCol('sessions'),
+          fetchCol('reports'),
+          fetchCol('custom_assets')
         ]);
+
         if (profiles.length) state.users = profiles;
+        state.friendships = friendships;
         if (characters.length) state.characters = characters;
         if (rooms.length) state.rooms = rooms;
-        state.customAssets = customAssets.filter(a => a.isActive !== false);
-        this.hasSyncedFromCloud = true;
-        applyCustomAssetsRegistry();
         if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
-        saveLocalStateOnly();
-        this.startFriendshipsListener();
-        this.startRoomsListener();
-        this.startSpotsListener();
-        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
-        return true;
-      } catch (e) {
-        console.warn('[CloudBackend.syncCoreFromCloud]', e);
-        return false;
-      }
-    },
-
-    // 第二階段背景同步：單次補抓好友、公共空間、圖書館劇本／團錄與檢舉（不卡登入、零輪詢）
-    async syncSecondaryFromCloud() {
-      if (!this.enabled || !this.db) return false;
-      try {
-        const [friendships, spots, scenarios, sessions, reports] = await Promise.all([
-          this._fetchCol('friendships'),
-          this._fetchCol('spots'),
-          this._fetchCol('scenarios'),
-          this._fetchCol('sessions'),
-          this._fetchCol('reports')
-        ]);
-        state.friendships = friendships;
         if (spots.length) {
           const cloudMap = new Map(spots.map(s => [s.id, s]));
           state.spots = state.spots.map(localSp => {
@@ -2081,37 +1954,28 @@
         if (sessions.length) state.sessions = sessions;
         if (reports.length) state.reports = reports;
         if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
-        saveLocalStateOnly();
-        if (typeof updateNavBadges === 'function') updateNavBadges();
-        // 若玩家剛好已點開對應子頁，無縫刷新該頁
-        const isActive = (id) => { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); };
-        if (isActive('screen-friends') && typeof window._refreshFriendsView === 'function') window._refreshFriendsView();
-        else if (isActive('screen-map') && typeof openMapScreen === 'function') openMapScreen();
-        else if (isActive('screen-spot') && typeof renderSpot === 'function') renderSpot();
-        else if (isActive('screen-card') && typeof renderCharCard === 'function') renderCharCard();
+        if (customAssets.length) {
+          state.customAssets = customAssets.filter(a => a.isActive !== false);
+          applyCustomAssetsRegistry();
+        }
+        this.startFriendshipsListener();
+        this.startRoomsListener();
+        this.startSpotsListener();
+        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
         return true;
       } catch (e) {
         return false;
       }
     },
 
-    async syncAllFromCloud() {
-      if (!this.enabled || !this.db) return false;
-      const [coreOk, secOk] = await Promise.all([
-        this.syncCoreFromCloud(),
-        this.syncSecondaryFromCloud()
-      ]);
-      return coreOk && secOk;
-    },
-
     scheduleCloudPush() {
-      if (!this.enabled || !this.hasSyncedFromCloud || !state.currentUserId || state.isGuest) return;
+      if (!this.enabled || !state.currentUserId || state.isGuest) return;
       if (this.syncTimer) clearTimeout(this.syncTimer);
       this.syncTimer = setTimeout(() => this.pushUserDataNow(), 700);
     },
 
     async pushUserDataNow() {
-      if (!this.enabled || !this.db || !this.hasSyncedFromCloud || !state.currentUserId || state.isGuest) return;
+      if (!this.enabled || !this.db || !state.currentUserId || state.isGuest) return;
       try {
         const batchWrite = async (colName, items) => {
           if (!items || !items.length) return;
@@ -2900,7 +2764,6 @@
   ]);
 
   function sanitizeLegacyAssetsInState() {
-    if (typeof CloudBackend !== 'undefined' && CloudBackend.enabled && !CloudBackend.hasSyncedFromCloud) return;
     const customIds = new Set((state.customAssets || []).map(a => a.id));
     if (Array.isArray(state.rooms)) {
       state.rooms.forEach(r => {
@@ -3061,13 +2924,10 @@
   }
 
   function saveLocalStateOnly() {
-    if ((!CloudBackend.enabled || CloudBackend.hasSyncedFromCloud) && state.currentUserId && !state.isGuest) {
-      LocalCacheDB.scheduleSave(state.currentUserId, state);
-    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (e) {
-      // 若本機 localStorage 容量已滿且已啟用雲端同步，完整素材已由 IndexedDB 保存，此處僅保留輕量狀態
+      // 若本機容量已滿且已啟用雲端同步，改為略過龐大素材圖片快取以確保其他狀態正常儲存
       if (CloudBackend.enabled) {
         try {
           const slim = { ...state, customAssets: [] };
@@ -5115,7 +4975,7 @@
 
           if (isMine) {
             state.selectedCharId = ch.id;
-            saveLocalStateOnly();
+            saveState();
             drag.actor.targetX = null;
             drag.actor.targetY = null;
             drag.actor.animState = 'idle';
@@ -5886,11 +5746,8 @@
       showToast('☁️ 正在開啟 Google 帳號選單...');
       const fbUser = await CloudBackend.signInWithGoogle();
       if (!fbUser) return; // redirecting
-      const [isNew] = await Promise.all([
-        CloudBackend.ensureProfileForAuthUser(fbUser),
-        CloudBackend.syncCoreFromCloud()
-      ]);
-      CloudBackend.syncSecondaryFromCloud();
+      const isNew = await CloudBackend.ensureProfileForAuthUser(fbUser);
+      await CloudBackend.syncAllFromCloud();
       const user = state.users.find(u => u.id === fbUser.uid);
       if (user && user.isBanned) {
         await CloudBackend.signOut();
@@ -5913,7 +5770,6 @@
         openCharCreator(true);
         showToast(`歡迎加入探索者公寓，${nick}！`);
       } else {
-        LocalCacheDB.saveNow(fbUser.uid, state);
         applyUserAudioSettings();
         backToMain();
         showToast(`歡迎回來，${user ? user.nickname : (fbUser.email || '')}！`);
@@ -5950,8 +5806,7 @@
         try {
           showToast('☁️ 正在連線雲端登入...');
           const authUser = await CloudBackend.signIn(email, pwd);
-          await CloudBackend.syncCoreFromCloud();
-          CloudBackend.syncSecondaryFromCloud();
+          await CloudBackend.syncAllFromCloud();
           const user = state.users.find(u => u.id === authUser.id);
           if (user && user.isBanned) {
             await CloudBackend.signOut();
@@ -5989,8 +5844,7 @@
         try {
           showToast('☁️ 正在建立雲端帳號...');
           const authUser = await CloudBackend.signUp(email, pwd, nick);
-          await CloudBackend.syncCoreFromCloud();
-          CloudBackend.syncSecondaryFromCloud();
+          await CloudBackend.syncAllFromCloud();
           const newUid = authUser.id;
           const firstRoom = {
             id: uid('r'), ownerId: newUid, floorIndex: 1, name: '第 1 層・我的第一間小屋',
@@ -8163,17 +8017,36 @@
     }
   }
 
-  function saveCurrentDecorate(silent = false) {
-    saveLocalStateOnly();
-    CloudBackend.pushUserDataNow();
-    decRoomsSnapshot = JSON.stringify(state.rooms);
-    decDirty = false;
-    updateDecorateSaveBtn();
-    refreshDecorateRoomSelect();
-    if (!silent) {
-      const rm = state.rooms.find(r => r.id === decRoomId);
-      AudioEngine.sfx('save');
-      showToast(`已儲存「${rm ? rm.name : '目前房間'}」的修改！`);
+  async function saveCurrentDecorate(silent = false) {
+    const rm = state.rooms.find(r => r.id === decRoomId);
+    const btn = document.getElementById('btn-decorate-save');
+    if (rm) rm.updatedAt = Date.now();
+    if (btn && !silent) {
+      btn.disabled = true;
+      btn.textContent = '儲存中…';
+    }
+    try {
+      saveLocalStateOnly();
+      let cloudOk = true;
+      if (CloudBackend.enabled && !state.isGuest && rm) {
+        cloudOk = await CloudBackend.patchCloudDoc('rooms', rm.id, rm);
+      }
+      if (!cloudOk) {
+        decDirty = true;
+        if (!silent) showToast('⚠️ 雲端儲存失敗，請檢查網路後再點一次「儲存修改」');
+        return false;
+      }
+      decRoomsSnapshot = JSON.stringify(state.rooms);
+      decDirty = false;
+      refreshDecorateRoomSelect();
+      if (!silent) {
+        AudioEngine.sfx('save');
+        showToast(`✓ 已儲存「${rm ? rm.name : '目前房間'}」到雲端！`);
+      }
+      return true;
+    } finally {
+      if (btn) btn.disabled = false;
+      updateDecorateSaveBtn();
     }
   }
 
@@ -8211,10 +8084,12 @@
       closeModal();
       onProceed();
     });
-    document.getElementById('dcl-save').addEventListener('click', () => {
-      saveCurrentDecorate(false);
-      closeModal();
-      onProceed();
+    document.getElementById('dcl-save').addEventListener('click', async () => {
+      const ok = await saveCurrentDecorate(false);
+      if (ok) {
+        closeModal();
+        onProceed();
+      }
     });
   }
 
@@ -11171,141 +11046,47 @@
     };
 
     if (CloudBackend.enabled && CloudBackend.auth) {
-      // 不阻塞啟動流程，但先切換為載入中提示，避免畫面看起來卡在登入表單
       setAuthLoadingUI(true, '☁️ 正在確認登入狀態…');
-      CloudBackend.auth.getRedirectResult().catch(() => {});
-      let bootedUid = null;
-      let bootingUid = null;
-
+      try { await CloudBackend.auth.getRedirectResult(); } catch (e) {}
+      let handled = false;
       CloudBackend.auth.onAuthStateChanged(async (fbUser) => {
-        if (!fbUser) {
-          bootedUid = null;
-          bootingUid = null;
-          setAuthLoadingUI(false);
-          showScreen('screen-auth');
-          return;
-        }
-        if (bootedUid === fbUser.uid || bootingUid === fbUser.uid) return;
-        bootingUid = fbUser.uid;
-
-        // 1. 優先讀取本機 IndexedDB 完整快取（含全部家具素材與全部角色，無 5MB 上限問題）
-        const cached = await LocalCacheDB.load();
-        const cs = cached && cached.state ? cached.state : null;
-        const cachedUser = cs && Array.isArray(cs.users) ? cs.users.find(u => u.id === fbUser.uid) : null;
-        const hasFullIdbCache = !!(
-          cached && cached.savedUid === fbUser.uid &&
-          cachedUser && !cachedUser.isBanned &&
-          Array.isArray(cs.rooms) && cs.rooms.some(r => r.ownerId === fbUser.uid) &&
-          Array.isArray(cs.characters) && cs.characters.length > 0 &&
-          Array.isArray(cs.customAssets) && cs.customAssets.length > 0
-        );
-
-        if (hasFullIdbCache) {
-          // 完整快取命中：直接還原全部家具與角色，秒開主畫面（不卡登入、不缺家具、不缺角色）
-          state.users = cs.users;
-          if (Array.isArray(cs.friendships)) state.friendships = cs.friendships;
-          state.characters = cs.characters;
-          state.rooms = cs.rooms;
-          if (Array.isArray(cs.spots) && cs.spots.length) state.spots = cs.spots;
-          if (Array.isArray(cs.scenarios)) state.scenarios = cs.scenarios;
-          if (Array.isArray(cs.sessions)) state.sessions = cs.sessions;
-          if (Array.isArray(cs.reports)) state.reports = cs.reports;
-          state.customAssets = cs.customAssets;
-          if (cs.selectedCharId) state.selectedCharId = cs.selectedCharId;
-
+        if (handled) return;
+        handled = true;
+        if (fbUser) {
+          setAuthLoadingUI(true, '☁️ 正在從雲端載入全部資料…');
+          const [isNew] = await Promise.all([
+            CloudBackend.ensureProfileForAuthUser(fbUser),
+            CloudBackend.syncAllFromCloud()
+          ]);
+          const user = state.users.find(u => u.id === fbUser.uid);
+          if (user && user.isBanned) {
+            setAuthLoadingUI(false);
+            await CloudBackend.signOut();
+            showToast('此帳號目前已被管理員封鎖');
+            showScreen('screen-auth');
+            return;
+          }
           state.currentUserId = fbUser.uid;
           state.isGuest = false;
           state.viewingUserId = fbUser.uid;
-          applyCustomAssetsRegistry();
-          applyUserAudioSettings();
           setAuthLoadingUI(false);
-          backToMain();
-          bootedUid = fbUser.uid;
-          bootingUid = null;
-
-          // 背景執行一次核心＋次要同步（零輪詢、不增效能負擔；同步完成前鎖定雲端寫入防止舊資料覆蓋）
-          const coreSig = () => JSON.stringify({
-            u: (state.users || []).length,
-            c: (state.characters || []).map(x => [x.id, x.updatedAt || 0, x.isHidden ? 1 : 0]),
-            r: (state.rooms || []).filter(r => r.ownerId === state.viewingUserId).map(r => [r.id, r.name, (r.items || []).length, r.slots, r.wallStyle, r.floorStyle, r.frameStyle, r.coverUrl ? r.coverUrl.length : 0]),
-            a: (state.customAssets || []).map(x => [x.id, x.updatedAt || 0])
-          });
-          const beforeSig = coreSig();
-
-          Promise.all([
-            CloudBackend.ensureProfileForAuthUser(fbUser).catch(() => false),
-            CloudBackend.syncCoreFromCloud()
-          ]).then(async ([, ok]) => {
-            if (!ok) return;
-            const liveUser = state.users.find(u => u.id === fbUser.uid);
-            if (liveUser && liveUser.isBanned) {
-              await CloudBackend.signOut();
-              showToast('此帳號目前已被管理員封鎖');
-              showScreen('screen-auth');
-              return;
-            }
+          if (isNew && !state.rooms.some(r => r.ownerId === fbUser.uid)) {
+            state.rooms.push({
+              id: uid('r'), ownerId: fbUser.uid, floorIndex: 1, name: '第 1 層',
+              wallStyle: 'wood', frameStyle: 'wood', visibility: 'public', isHidden: false,
+              coverUrl: '', items: [], slots: []
+            });
+            await CloudBackend.pushUserDataNow();
             applyUserAudioSettings();
-            LocalCacheDB.saveNow(fbUser.uid, state);
-            if (coreSig() !== beforeSig) {
-              const isMainVisible = !SCREEN_IDS.some(sid => {
-                const el = document.getElementById(sid);
-                return el && el.classList.contains('active');
-              });
-              if (isMainVisible) renderMainFloors();
-              else if (typeof renderTopBar === 'function') renderTopBar();
-            }
-            CloudBackend.syncSecondaryFromCloud();
-          }).catch(() => {});
-          return;
-        }
-
-        // 2. 首次在此瀏覽器登入（尚無完整 IndexedDB 快取）：顯示清楚的載入畫面，同步完成立即存入完整快取並進主頁
-        setAuthLoadingUI(true, '☁️ 正在同步小屋、角色與家具素材…');
-        let [isNew, coreOk] = await Promise.all([
-          CloudBackend.ensureProfileForAuthUser(fbUser).catch(() => false),
-          CloudBackend.syncCoreFromCloud()
-        ]);
-        if (!coreOk) {
-          setAuthLoadingUI(true, '☁️ 網路較慢，正在重新連線雲端…');
-          await new Promise(r => setTimeout(r, 1000));
-          coreOk = await CloudBackend.syncCoreFromCloud();
-        }
-        const user = state.users.find(u => u.id === fbUser.uid);
-        if (user && user.isBanned) {
-          bootingUid = null;
-          setAuthLoadingUI(false);
-          await CloudBackend.signOut();
-          showToast('此帳號目前已被管理員封鎖');
-          showScreen('screen-auth');
-          return;
-        }
-        state.currentUserId = fbUser.uid;
-        state.isGuest = false;
-        state.viewingUserId = fbUser.uid;
-        if (coreOk) {
-          if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
-          LocalCacheDB.saveNow(fbUser.uid, state);
-        } else {
-          showToast('☁️ 雲端同步逾時，進入後可點右下角刷新按鈕補載');
-        }
-        CloudBackend.syncSecondaryFromCloud();
-        bootedUid = fbUser.uid;
-        bootingUid = null;
-        setAuthLoadingUI(false);
-
-        if (isNew && !state.rooms.some(r => r.ownerId === fbUser.uid)) {
-          state.rooms.push({
-            id: uid('r'), ownerId: fbUser.uid, floorIndex: 1, name: '第 1 層',
-            wallStyle: 'wood', frameStyle: 'wood', visibility: 'public', isHidden: false,
-            coverUrl: '', items: [], slots: []
-          });
-          await CloudBackend.pushUserDataNow();
+            openCharCreator(true);
+            return;
+          }
           applyUserAudioSettings();
-          openCharCreator(true);
-          return;
+          backToMain();
+        } else {
+          setAuthLoadingUI(false);
+          showScreen('screen-auth');
         }
-        applyUserAudioSettings();
-        backToMain();
       });
       return;
     }
