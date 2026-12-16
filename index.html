@@ -4765,7 +4765,7 @@
     // config: { sceneKey, wallStyle, coverUrl, items, charIds, interactive, onCoverClick, onOpenCharCard, onSelectOwnChar }
     const ctx = canvas.getContext('2d');
     const W = 720, H = 360;
-    const dpr = Math.min(2.5, Math.max(2, window.devicePixelRatio || 2));
+    const dpr = Math.min(2, Math.max(1.25, window.devicePixelRatio || 1.5));
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
 
@@ -4872,6 +4872,7 @@
       canvas.addEventListener('pointermove', (e) => {
         const c = sceneControllers.get(canvas.dataset.sceneKey);
         if (!c || !c.dragging || !c.dragging.actor) return;
+        window._perfBoostUntil = performance.now() + 350;
         const p = getPos(e);
         const dist = Math.hypot(p.x - c.dragging.startX, p.y - c.dragging.startY);
         if (dist > 8) {
@@ -5140,7 +5141,7 @@
     const dpr = ctrl.dpr || 2;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = ctrl._isSnapshot ? 'high' : 'medium';
 
     const t = nowMs / 1000;
     const wallAlias = { study: 'wood' };
@@ -5262,7 +5263,9 @@
             RealtimeHub.broadcastPresence('sync', { x: a.x, y: a.y, layer: a.layer, facing: a.facing, animState: 'idle' });
           }
         } else {
-          const spd = 2.2;
+          // 依幀間隔（dt）等比換算移動距離，30fps 與 60fps 下走路速度完全一致
+          const dtScale = Math.min(3, Math.max(0.5, (ctrl._frameDt || 33.3) / 16.67));
+          const spd = 2.2 * dtScale;
           a.x += (dx / dist) * spd;
           a.y += (dy / dist) * spd;
           a.layer = (config.isRealtimeSpot && a.y >= 312) ? 'front' : 'mid';
@@ -5506,20 +5509,62 @@
   }
 
   let rafId = null;
+  let lastRenderLoopAt = 0;
+  window._perfBoostUntil = 0;
+
   function startRenderLoop() {
     if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+    if (document.hidden) return;
+    lastRenderLoopAt = 0;
     const loop = (now) => {
+      if (document.hidden) {
+        rafId = null;
+        return;
+      }
+      // 智慧降幀：平常 30fps 省電降溫，拖曳角色／家具時自動切回 60fps 保持滑順
+      const minInterval = (now < (window._perfBoostUntil || 0)) ? 15 : 32;
+      if (lastRenderLoopAt && (now - lastRenderLoopAt) < minInterval) {
+        rafId = requestAnimationFrame(loop);
+        return;
+      }
+      const frameDt = lastRenderLoopAt ? Math.min(60, now - lastRenderLoopAt) : 33.3;
+      lastRenderLoopAt = now;
+
+      // 判斷目前是否有覆蓋式全螢幕子頁開啟（如角色卡、圖書館、好友、設定、佈置等）
+      const activeOverlay = document.querySelector('.screen.active');
+      const vh = window.innerHeight || 900;
+
       sceneControllers.forEach((ctrl, key) => {
         if (!document.body.contains(ctrl.canvas)) {
           sceneControllers.delete(key);
           return;
         }
+        // 可見性裁切：子頁開啟時僅繪製該子頁內的畫布，底層被蓋住的主頁樓層完全暫停（0% 消耗）
+        if (activeOverlay) {
+          if (!activeOverlay.contains(ctrl.canvas)) return;
+        } else {
+          if (ctrl.canvas.closest('.screen')) return;
+        }
+        // 視窗裁切：捲出可視區域以外的樓層不重繪
+        const rect = ctrl.canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || rect.bottom < -40 || rect.top > vh + 40) return;
+
+        ctrl._frameDt = frameDt;
         renderSceneFrame(ctrl, now);
       });
       rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    } else if (!rafId) {
+      startRenderLoop();
+    }
+  });
 
   /* =========================================================================
      6. 浮動他人角色快捷列
@@ -6007,16 +6052,20 @@
 
       stopCreatorPreviewLoop();
       const startTs = performance.now();
+      let lastCrAt = 0;
       const drawCr = (now) => {
         const cv = document.getElementById('creator-preview');
         if (!cv || !document.getElementById('screen-onboard').classList.contains('active')) {
           stopCreatorPreviewLoop();
           return;
         }
-        const ctx = cv.getContext('2d');
-        ctx.clearRect(0, 0, cv.width, cv.height);
-        const t = (now - startTs) / 1000;
-        drawChibi(ctx, { name: draft.name || '新角色', appearance: draft }, 64, 124, { time: t, animState: creatorAnim, scale: 1.02 });
+        if (!document.hidden && (!lastCrAt || now - lastCrAt >= 32)) {
+          lastCrAt = now;
+          const ctx = cv.getContext('2d');
+          ctx.clearRect(0, 0, cv.width, cv.height);
+          const t = (now - startTs) / 1000;
+          drawChibi(ctx, { name: draft.name || '新角色', appearance: draft }, 64, 124, { time: t, animState: creatorAnim, scale: 1.02 });
+        }
         creatorAnimRaf = requestAnimationFrame(drawCr);
       };
       creatorAnimRaf = requestAnimationFrame(drawCr);
@@ -6281,6 +6330,7 @@
       canvas: snapCv,
       ctx: sctx,
       dpr,
+      _isSnapshot: true,
       config: { ...ctrl.config, hideSelectionArrow: true, hideCardBtns: true }
     };
     renderSceneFrame(snapCtrl, performance.now());
@@ -8326,6 +8376,7 @@
     };
     decCv.onpointermove = (e) => {
       if (!dragFurn) return;
+      window._perfBoostUntil = performance.now() + 350;
       const rect = decCv.getBoundingClientRect();
       const px = (e.clientX - rect.left) * (720 / rect.width);
       const py = (e.clientY - rect.top) * (360 / rect.height);
