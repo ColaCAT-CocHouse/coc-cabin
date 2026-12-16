@@ -2009,7 +2009,7 @@
             verToSave = await this.bumpAssetsVersion();
           }
           if (verToSave > 0 && fresh.length > 0) {
-            AssetCacheDB.save(verToSave, fresh);
+            await AssetCacheDB.save(verToSave, fresh);
           }
           return fresh;
         }
@@ -2028,43 +2028,108 @@
       }
     },
 
-    // 純雲端第一階段：玩家資料（帳號、角色、房間）100% 即時讀雲端；靜態圖庫依版本號智慧快取
-    async syncCoreFromCloud(forceAssets = false) {
-      if (!this.enabled || !this.db) return false;
+    // 第一階段極速載入：只向雲端抓「登入者本人」的帳號、房間、角色（含進駐自家房間的好友角色）＋版本比對靜態圖庫
+    // 不搶頻寬、不載入其他玩家的大量圖檔，且玩家自身資料 100% 即時來自雲端
+    async syncMyHouseFast(uid) {
+      if (!this.enabled || !this.db || !uid) return false;
       try {
-        const [profiles, characters, rooms, customAssets] = await Promise.all([
-          this._fetchCol('profiles'),
-          this._fetchCol('characters'),
-          this._fetchCol('rooms'),
-          this._fetchCustomAssetsSmart(forceAssets)
+        const [myProfileSnap, myRoomsSnap, myCharsSnap, customAssets] = await Promise.all([
+          this.db.collection('profiles').doc(String(uid)).get(),
+          this.db.collection('rooms').where('ownerId', '==', String(uid)).get(),
+          this.db.collection('characters').where('ownerId', '==', String(uid)).get(),
+          this._fetchCustomAssetsSmart(false)
         ]);
-        if (profiles.length) state.users = profiles;
-        if (characters.length) state.characters = characters;
-        if (rooms.length) state.rooms = rooms;
+        const myProfile = myProfileSnap.exists ? { id: myProfileSnap.id, ...myProfileSnap.data() } : null;
+        const myRooms = myRoomsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        const myChars = myCharsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+        // 若自己房間裡有好友角色進駐，順手補抓那幾張好友角色卡（只抓必要的單筆文件）
+        const myCharIds = new Set(myChars.map(c => c.id));
+        const guestCharIds = new Set();
+        myRooms.forEach(r => {
+          (r.slots || []).forEach(s => {
+            if (s && s.charId && !myCharIds.has(s.charId)) guestCharIds.add(s.charId);
+          });
+        });
+        let guestChars = [];
+        if (guestCharIds.size > 0) {
+          const snaps = await Promise.all(
+            Array.from(guestCharIds).map(cid => this.db.collection('characters').doc(String(cid)).get().catch(() => null))
+          );
+          guestChars = snaps.filter(s => s && s.exists).map(s => ({ id: s.id, ...s.data() }));
+        }
+
+        if (myProfile) {
+          state.users = [myProfile, ...(state.users || []).filter(u => u.id !== myProfile.id)];
+        }
+        // 以雲端最新資料直接覆蓋自己名下的房間與角色（100% 雲端權威，無舊快取殘留）
+        state.rooms = [...myRooms, ...(state.rooms || []).filter(r => r.ownerId !== uid)];
+        const freshCharIds = new Set([...myChars, ...guestChars].map(c => c.id));
+        state.characters = [...myChars, ...guestChars, ...(state.characters || []).filter(c => c.ownerId !== uid && !freshCharIds.has(c.id))];
+
         if (customAssets.length) {
           state.customAssets = customAssets;
           applyCustomAssetsRegistry();
         }
-        if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
-        this.startRoomsListener();
         if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
         return true;
       } catch (e) {
+        console.warn('[CloudBackend.syncMyHouseFast]', e);
         return false;
       }
     },
 
-    // 純雲端第二階段：進主頁後立刻補齊好友、公共空間、圖書館劇本與團錄（單次抓取、零輪詢、絕不碰房間與角色）
-    async syncSecondaryFromCloud() {
+    // 第二階段背景補齊：進入主畫面「之後」才單次抓取其他玩家資料、好友、公共空間、圖書館劇本與團錄
+    // 絕不與進主頁搶頻寬，且合併時嚴格保護使用者剛儲存的房間／角色不被舊快照覆蓋
+    async syncWorldInBackground() {
       if (!this.enabled || !this.db) return false;
       try {
-        const [friendships, spots, scenarios, sessions, reports] = await Promise.all([
+        const [profiles, characters, rooms, friendships, spots, scenarios, sessions, reports] = await Promise.all([
+          this._fetchCol('profiles'),
+          this._fetchCol('characters'),
+          this._fetchCol('rooms'),
           this._fetchCol('friendships'),
           this._fetchCol('spots'),
           this._fetchCol('scenarios'),
           this._fetchCol('sessions'),
           this._fetchCol('reports')
         ]);
+        if (profiles.length) state.users = profiles;
+        if (characters.length) {
+          const localCharMap = new Map((state.characters || []).map(c => [c.id, c]));
+          const cloudCharIds = new Set(characters.map(c => c.id));
+          const mergedChars = characters.map(cc => {
+            const lc = localCharMap.get(cc.id);
+            if (lc && lc.ownerId === state.currentUserId && (lc.updatedAt || 0) > (cc.updatedAt || 0)) return lc;
+            return cc;
+          });
+          // 保留本機剛新建尚未出現在快照中的自己角色
+          (state.characters || []).forEach(lc => {
+            if (lc.ownerId === state.currentUserId && !cloudCharIds.has(lc.id)) mergedChars.push(lc);
+          });
+          state.characters = mergedChars;
+        }
+        if (rooms.length) {
+          const decEl = document.getElementById('screen-decorate');
+          const inDecorate = !!(decEl && decEl.classList.contains('active'));
+          const localRoomMap = new Map((state.rooms || []).map(r => [r.id, r]));
+          const cloudRoomIds = new Set(rooms.map(r => r.id));
+          const mergedRooms = rooms.map(cr => {
+            const lr = localRoomMap.get(cr.id);
+            if (!lr) return cr;
+            if (inDecorate && typeof decRoomId !== 'undefined' && cr.id === decRoomId) {
+              return { ...lr, slots: Array.isArray(cr.slots) ? cr.slots : lr.slots };
+            }
+            if (lr.ownerId === state.currentUserId && (lr.updatedAt || 0) > (cr.updatedAt || 0)) {
+              return { ...lr, slots: Array.isArray(cr.slots) ? cr.slots : lr.slots };
+            }
+            return cr;
+          });
+          (state.rooms || []).forEach(lr => {
+            if (lr.ownerId === state.currentUserId && !cloudRoomIds.has(lr.id)) mergedRooms.push(lr);
+          });
+          state.rooms = mergedRooms;
+        }
         state.friendships = friendships;
         if (spots.length) {
           const cloudMap = new Map(spots.map(s => [s.id, s]));
@@ -2087,7 +2152,9 @@
         if (sessions.length) state.sessions = sessions;
         if (reports.length) state.reports = reports;
         if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
+        if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
         this.startFriendshipsListener();
+        this.startRoomsListener();
         this.startSpotsListener();
         if (typeof updateNavBadges === 'function') updateNavBadges();
         const isActive = (id) => { const el = document.getElementById(id); return !!(el && el.classList.contains('active')); };
@@ -2103,11 +2170,56 @@
 
     async syncAllFromCloud(forceAssets = false) {
       if (!this.enabled || !this.db) return false;
-      const [coreOk, secOk] = await Promise.all([
-        this.syncCoreFromCloud(forceAssets),
-        this.syncSecondaryFromCloud()
-      ]);
-      return coreOk && secOk;
+      try {
+        const [profiles, friendships, characters, rooms, spots, scenarios, sessions, reports, customAssets] = await Promise.all([
+          this._fetchCol('profiles'),
+          this._fetchCol('friendships'),
+          this._fetchCol('characters'),
+          this._fetchCol('rooms'),
+          this._fetchCol('spots'),
+          this._fetchCol('scenarios'),
+          this._fetchCol('sessions'),
+          this._fetchCol('reports'),
+          this._fetchCustomAssetsSmart(forceAssets)
+        ]);
+        if (profiles.length) state.users = profiles;
+        state.friendships = friendships;
+        if (characters.length) state.characters = characters;
+        if (rooms.length) state.rooms = rooms;
+        if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
+        if (spots.length) {
+          const cloudMap = new Map(spots.map(s => [s.id, s]));
+          state.spots = state.spots.map(localSp => {
+            const cloudSp = cloudMap.get(localSp.id);
+            if (!cloudSp) return localSp;
+            cloudMap.delete(localSp.id);
+            return {
+              ...localSp,
+              ...cloudSp,
+              decorations: Array.isArray(cloudSp.decorations) ? cloudSp.decorations : (localSp.decorations || []),
+              presences: Array.isArray(cloudSp.presences) ? cloudSp.presences : (localSp.presences || [])
+            };
+          });
+          cloudMap.forEach(extraSp => {
+            if (extraSp.name) state.spots.push({ decorations: [], presences: [], ...extraSp });
+          });
+        }
+        if (scenarios.length) state.scenarios = scenarios;
+        if (sessions.length) state.sessions = sessions;
+        if (reports.length) state.reports = reports;
+        if (typeof enforceSpotDefaults === 'function') enforceSpotDefaults();
+        if (customAssets.length) {
+          state.customAssets = customAssets;
+          applyCustomAssetsRegistry();
+        }
+        this.startFriendshipsListener();
+        this.startRoomsListener();
+        this.startSpotsListener();
+        if (typeof ensureOwnFriendCodeSaved === 'function') ensureOwnFriendCodeSaved();
+        return true;
+      } catch (e) {
+        return false;
+      }
     },
 
     scheduleCloudPush() {
@@ -11215,13 +11327,15 @@
         if (handled) return;
         handled = true;
         if (fbUser) {
-          setAuthLoadingUI(true, '☁️ 正在從雲端載入小屋與素材…');
-          // 同步啟動第二階段（好友／公共空間／圖書館／團錄），但主畫面只需等第一階段核心 4 集合完成即刻進入
-          const secPromise = CloudBackend.syncSecondaryFromCloud();
-          const [isNew] = await Promise.all([
+          setAuthLoadingUI(true, '☁️ 正在載入你的小屋…');
+          // 先只抓登入者自己的房間、角色與版本比對靜態圖庫，完全不與其他玩家／圖書館搶頻寬
+          const [isNew, fastOk] = await Promise.all([
             CloudBackend.ensureProfileForAuthUser(fbUser),
-            CloudBackend.syncCoreFromCloud()
+            CloudBackend.syncMyHouseFast(fbUser.uid)
           ]);
+          if (!fastOk) {
+            await CloudBackend.syncAllFromCloud(false);
+          }
           const user = state.users.find(u => u.id === fbUser.uid);
           if (user && user.isBanned) {
             setAuthLoadingUI(false);
@@ -11233,7 +11347,6 @@
           state.currentUserId = fbUser.uid;
           state.isGuest = false;
           state.viewingUserId = fbUser.uid;
-          if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
           setAuthLoadingUI(false);
           if (isNew && !state.rooms.some(r => r.ownerId === fbUser.uid)) {
             state.rooms.push({
@@ -11244,11 +11357,13 @@
             await CloudBackend.pushUserDataNow();
             applyUserAudioSettings();
             openCharCreator(true);
+            if (fastOk) CloudBackend.syncWorldInBackground();
             return;
           }
           applyUserAudioSettings();
           backToMain();
-          void secPromise;
+          // 進主頁後再單次補齊其他玩家、好友、公共空間、圖書館與團錄（不搶進頁頻寬、零輪詢）
+          if (fastOk) CloudBackend.syncWorldInBackground();
         } else {
           setAuthLoadingUI(false);
           showScreen('screen-auth');
