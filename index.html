@@ -1575,6 +1575,65 @@
     appId: '1:595018567313:web:d60ceefe1ca2a0e97fb930'
   };
 
+  // 純靜態圖庫快取（IndexedDB 僅快取 custom_assets 家具／紙娃娃 PNG 圖檔，絕不快取任何房間、角色、角色紙或團錄資料；零常駐耗能）
+  const AssetCacheDB = {
+    dbName: 'coc_cabin_assets_only_v1',
+    storeName: 'assets',
+    _open() {
+      return new Promise((resolve) => {
+        if (typeof indexedDB === 'undefined') { resolve(null); return; }
+        let done = false;
+        const t = setTimeout(() => { if (!done) { done = true; resolve(null); } }, 1500);
+        try {
+          const req = indexedDB.open(this.dbName, 1);
+          req.onupgradeneeded = () => {
+            try {
+              if (!req.result.objectStoreNames.contains(this.storeName)) {
+                req.result.createObjectStore(this.storeName);
+              }
+            } catch (e) {}
+          };
+          req.onsuccess = () => { if (!done) { done = true; clearTimeout(t); resolve(req.result); } };
+          req.onerror = () => { if (!done) { done = true; clearTimeout(t); resolve(null); } };
+          req.onblocked = () => { if (!done) { done = true; clearTimeout(t); resolve(null); } };
+        } catch (e) {
+          if (!done) { done = true; clearTimeout(t); resolve(null); }
+        }
+      });
+    },
+    async load() {
+      const db = await this._open();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        let done = false;
+        const t = setTimeout(() => { if (!done) { done = true; resolve(null); } }, 1500);
+        try {
+          const tx = db.transaction(this.storeName, 'readonly');
+          const req = tx.objectStore(this.storeName).get('pack');
+          req.onsuccess = () => { if (!done) { done = true; clearTimeout(t); resolve(req.result || null); } };
+          req.onerror = () => { if (!done) { done = true; clearTimeout(t); resolve(null); } };
+        } catch (e) {
+          if (!done) { done = true; clearTimeout(t); resolve(null); }
+        }
+      });
+    },
+    async save(version, assets) {
+      if (!version || !Array.isArray(assets)) return;
+      const db = await this._open();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, 'readwrite');
+          tx.objectStore(this.storeName).put({ version, assets, savedAt: Date.now() }, 'pack');
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (e) {
+          resolve(false);
+        }
+      });
+    }
+  };
+
   const CloudBackend = {
     app: null,
     auth: null,
@@ -1919,21 +1978,71 @@
       return snap.docs.map(d => ({ id: d.id, ...d.data() }));
     },
 
-    // 純雲端第一階段：先抓主畫面必備的 4 個集合（100% 雲端最新資料、零本機舊快取、零寫入鎖）
-    async syncCoreFromCloud() {
+    async bumpAssetsVersion() {
+      if (!this.enabled || !this.db) return 0;
+      const v = Date.now();
+      try {
+        await this.db.collection('custom_assets').doc('__assets_version__').set({
+          id: '__assets_version__', category: '__meta__', v, updatedAt: v
+        }, { merge: true });
+      } catch (e) {}
+      return v;
+    },
+
+    // 只針對靜態圖檔素材（custom_assets）做版本號比對快取；玩家房間、角色、角色紙與團錄一律 100% 即時讀雲端
+    async _fetchCustomAssetsSmart(forceServer = false) {
+      const cleanAssets = (list) => (list || []).filter(a => a && a.id !== '__assets_version__' && a.category !== '__meta__' && a.isActive !== false);
+      try {
+        if (!forceServer) {
+          const [cached, verSnap] = await Promise.all([
+            AssetCacheDB.load(),
+            this.db.collection('custom_assets').doc('__assets_version__').get().catch(() => null)
+          ]);
+          const cloudVer = (verSnap && verSnap.exists) ? Number(verSnap.data().v || 0) : 0;
+          if (cached && cached.version > 0 && cloudVer > 0 && cached.version === cloudVer && Array.isArray(cached.assets) && cached.assets.length > 0) {
+            return cached.assets;
+          }
+          // 首次載入或管理員更新過圖檔：從雲端下載完整圖檔並更新本機圖檔快取
+          const fresh = cleanAssets(await this._fetchCol('custom_assets'));
+          let verToSave = cloudVer;
+          if (!verToSave && fresh.length > 0) {
+            verToSave = await this.bumpAssetsVersion();
+          }
+          if (verToSave > 0 && fresh.length > 0) {
+            AssetCacheDB.save(verToSave, fresh);
+          }
+          return fresh;
+        }
+        // 手動強制刷新：直接抓雲端最新圖檔並更新本機圖檔快取
+        const [freshRaw, verSnap] = await Promise.all([
+          this._fetchCol('custom_assets'),
+          this.db.collection('custom_assets').doc('__assets_version__').get().catch(() => null)
+        ]);
+        const fresh = cleanAssets(freshRaw);
+        let verToSave = (verSnap && verSnap.exists) ? Number(verSnap.data().v || 0) : 0;
+        if (!verToSave && fresh.length > 0) verToSave = await this.bumpAssetsVersion();
+        if (verToSave > 0 && fresh.length > 0) AssetCacheDB.save(verToSave, fresh);
+        return fresh;
+      } catch (e) {
+        return cleanAssets(await this._fetchCol('custom_assets'));
+      }
+    },
+
+    // 純雲端第一階段：玩家資料（帳號、角色、房間）100% 即時讀雲端；靜態圖庫依版本號智慧快取
+    async syncCoreFromCloud(forceAssets = false) {
       if (!this.enabled || !this.db) return false;
       try {
         const [profiles, characters, rooms, customAssets] = await Promise.all([
           this._fetchCol('profiles'),
           this._fetchCol('characters'),
           this._fetchCol('rooms'),
-          this._fetchCol('custom_assets')
+          this._fetchCustomAssetsSmart(forceAssets)
         ]);
         if (profiles.length) state.users = profiles;
         if (characters.length) state.characters = characters;
         if (rooms.length) state.rooms = rooms;
         if (customAssets.length) {
-          state.customAssets = customAssets.filter(a => a.isActive !== false);
+          state.customAssets = customAssets;
           applyCustomAssetsRegistry();
         }
         if (typeof dedupeOwnCharacterRoomSlots === 'function') dedupeOwnCharacterRoomSlots();
@@ -1992,10 +2101,10 @@
       }
     },
 
-    async syncAllFromCloud() {
+    async syncAllFromCloud(forceAssets = false) {
       if (!this.enabled || !this.db) return false;
       const [coreOk, secOk] = await Promise.all([
-        this.syncCoreFromCloud(),
+        this.syncCoreFromCloud(forceAssets),
         this.syncSecondaryFromCloud()
       ]);
       return coreOk && secOk;
@@ -2039,6 +2148,10 @@
       if (!this.enabled || !this.db || !colName || !id || !patchObj) return false;
       try {
         await this.db.collection(colName).doc(String(id)).set(patchObj, { merge: true });
+        if (colName === 'custom_assets' && id !== '__assets_version__') {
+          const v = await this.bumpAssetsVersion();
+          if (v > 0 && Array.isArray(state.customAssets)) AssetCacheDB.save(v, state.customAssets);
+        }
         return true;
       } catch (e) {
         console.warn('[CloudBackend.patchCloudDoc]', colName, id, e);
@@ -2050,12 +2163,20 @@
       if (!this.enabled || !this.db || !assetObj || !assetObj.id) return false;
       const payload = { ...assetObj, isActive: true, updatedAt: Date.now() };
       await this.db.collection('custom_assets').doc(String(assetObj.id)).set(payload, { merge: true });
+      const v = await this.bumpAssetsVersion();
+      if (v > 0 && Array.isArray(state.customAssets)) AssetCacheDB.save(v, state.customAssets);
       return true;
     },
 
     async deleteCloudRow(colName, id) {
       if (!this.enabled || !this.db || !id) return;
-      try { await this.db.collection(colName).doc(String(id)).delete(); } catch (e) {
+      try {
+        await this.db.collection(colName).doc(String(id)).delete();
+        if (colName === 'custom_assets' && id !== '__assets_version__') {
+          const v = await this.bumpAssetsVersion();
+          if (v > 0 && Array.isArray(state.customAssets)) AssetCacheDB.save(v, state.customAssets);
+        }
+      } catch (e) {
         console.warn('[CloudBackend.deleteCloudRow]', colName, id, e);
       }
     }
@@ -5955,7 +6076,7 @@
     if (CloudBackend.enabled && CloudBackend.db && (!state.customAssets || !state.customAssets.length)) {
       try {
         const snap = await CloudBackend.db.collection('custom_assets').get();
-        const loaded = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(a => a.isActive !== false);
+        const loaded = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(a => a.id !== '__assets_version__' && a.category !== '__meta__' && a.isActive !== false);
         if (loaded.length) {
           state.customAssets = loaded;
           applyCustomAssetsRegistry();
@@ -11019,7 +11140,7 @@
     try {
       const beforeSig = getLiveSnapshotSig();
       if (CloudBackend.enabled) {
-        const ok = await CloudBackend.syncAllFromCloud();
+        const ok = await CloudBackend.syncAllFromCloud(true);
         if (!ok) {
           showToast('刷新失敗，請稍候嘗試');
           return;
