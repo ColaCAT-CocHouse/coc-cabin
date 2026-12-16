@@ -2030,26 +2030,56 @@
     bgmStep: 0,
     bgmVol: 0.35,
     sfxVol: 0.5,
+    bgmEnabled: true,
+    sfxEnabled: true,
     started: false,
 
     init() {
-      if (this.started) return;
+      if (!this.bgmEnabled && !this.sfxEnabled) return;
+      if (this.started) {
+        if (this.bgmEnabled && this.bgmVol > 0.01 && !this.bgmTimer) this.startBGM();
+        return;
+      }
       try {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return;
         this.ctx = new AC();
         this.started = true;
-        this.startBGM();
+        if (this.bgmEnabled && this.bgmVol > 0.01) this.startBGM();
       } catch (e) {}
+    },
+
+    syncPowerState() {
+      if (!this.bgmEnabled || this.bgmVol <= 0.01 || document.hidden) {
+        this.stopBGM();
+      } else if (this.started && !this.bgmTimer) {
+        this.startBGM();
+      }
+      // 兩者皆關閉或切至背景分頁時直接暫停 AudioContext，完全釋放音訊執行緒與 CPU 耗損
+      if (this.ctx) {
+        if ((!this.bgmEnabled && !this.sfxEnabled) || document.hidden) {
+          if (this.ctx.state === 'running') this.ctx.suspend().catch(() => {});
+        } else if (this.bgmEnabled && this.bgmVol > 0.01 && this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+      }
     },
 
     setVolumes(bgm, sfx) {
       this.bgmVol = Math.max(0, Math.min(1, bgm));
       this.sfxVol = Math.max(0, Math.min(1, sfx));
+      this.syncPowerState();
+    },
+
+    setEnabled(bgmOn, sfxOn) {
+      this.bgmEnabled = bgmOn !== false;
+      this.sfxEnabled = sfxOn !== false;
+      if (this.bgmEnabled && this.bgmVol > 0.01) this.init();
+      this.syncPowerState();
     },
 
     playTone(freq, dur, type = 'sine', vol = 0.2, slideTo = null) {
-      if (!this.ctx || vol <= 0.001) return;
+      if (!this.ctx || vol <= 0.001 || document.hidden) return;
       if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
       const now = this.ctx.currentTime;
       const osc = this.ctx.createOscillator();
@@ -2067,6 +2097,7 @@
     },
 
     sfx(kind) {
+      if (!this.sfxEnabled || this.sfxVol <= 0.001) return;
       this.init();
       const v = this.sfxVol * 0.25;
       if (v <= 0.001) return;
@@ -2084,13 +2115,21 @@
       }
     },
 
+    stopBGM() {
+      if (this.bgmTimer) {
+        clearInterval(this.bgmTimer);
+        this.bgmTimer = null;
+      }
+    },
+
     startBGM() {
-      if (this.bgmTimer) clearInterval(this.bgmTimer);
+      this.stopBGM();
+      if (!this.bgmEnabled || this.bgmVol <= 0.01 || document.hidden) return;
       // 柔和溫暖的五聲音階繪本風旋律
       const notes = [392.0, 440.0, 523.25, 440.0, 329.63, 392.0, 440.0, 0,
                      587.33, 523.25, 440.0, 392.0, 329.63, 293.66, 329.63, 0];
       this.bgmTimer = setInterval(() => {
-        if (!this.ctx || this.bgmVol <= 0.01) return;
+        if (!this.ctx || !this.bgmEnabled || this.bgmVol <= 0.01 || document.hidden) return;
         const f = notes[this.bgmStep % notes.length];
         this.bgmStep++;
         if (f > 0) this.playTone(f, 0.45, 'sine', this.bgmVol * 0.055);
@@ -5559,6 +5598,7 @@
   }
 
   document.addEventListener('visibilitychange', () => {
+    if (typeof AudioEngine !== 'undefined' && AudioEngine.syncPowerState) AudioEngine.syncPowerState();
     if (document.hidden) {
       if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
     } else if (!rafId) {
@@ -5943,7 +5983,10 @@
 
   function applyUserAudioSettings() {
     const u = getCurrentUser();
-    if (u && u.settings) AudioEngine.setVolumes(u.settings.bgmVol, u.settings.sfxVol);
+    if (u && u.settings) {
+      AudioEngine.setVolumes(u.settings.bgmVol ?? 0.35, u.settings.sfxVol ?? 0.55);
+      AudioEngine.setEnabled(u.settings.bgmEnabled !== false, u.settings.sfxEnabled !== false);
+    }
   }
 
   // S02 創角（極簡內建基本款 ＋ 客製上傳兩張圖模式）
@@ -9480,12 +9523,24 @@
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
         <strong style="font-size:14px;">🔊 音量設定</strong>
         <div>
-          <div class="row-between"><span class="muted">背景音樂（BGM）</span><span id="vol-bgm-lbl" class="muted">${Math.round(AudioEngine.bgmVol*100)}%</span></div>
-          <input id="vol-bgm" type="range" min="0" max="100" value="${Math.round(AudioEngine.bgmVol*100)}" style="width:100%;">
+          <div class="row-between">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="chk-bgm-mute" type="checkbox" ${!AudioEngine.bgmEnabled ? 'checked' : ''} style="width:15px;height:15px;accent-color:var(--wood-mid);cursor:pointer;flex-shrink:0;">
+              <span class="muted">關閉背景音樂（BGM）</span>
+            </label>
+            <span id="vol-bgm-lbl" class="muted">${AudioEngine.bgmEnabled ? Math.round(AudioEngine.bgmVol*100) + '%' : '已關閉'}</span>
+          </div>
+          <input id="vol-bgm" type="range" min="0" max="100" value="${Math.round(AudioEngine.bgmVol*100)}" ${!AudioEngine.bgmEnabled ? 'disabled' : ''} style="width:100%;${!AudioEngine.bgmEnabled ? 'opacity:0.45;' : ''}">
         </div>
         <div>
-          <div class="row-between"><span class="muted">互動音效（SFX）</span><span id="vol-sfx-lbl" class="muted">${Math.round(AudioEngine.sfxVol*100)}%</span></div>
-          <input id="vol-sfx" type="range" min="0" max="100" value="${Math.round(AudioEngine.sfxVol*100)}" style="width:100%;">
+          <div class="row-between">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="chk-sfx-mute" type="checkbox" ${!AudioEngine.sfxEnabled ? 'checked' : ''} style="width:15px;height:15px;accent-color:var(--wood-mid);cursor:pointer;flex-shrink:0;">
+              <span class="muted">關閉互動音效（SFX）</span>
+            </label>
+            <span id="vol-sfx-lbl" class="muted">${AudioEngine.sfxEnabled ? Math.round(AudioEngine.sfxVol*100) + '%' : '已關閉'}</span>
+          </div>
+          <input id="vol-sfx" type="range" min="0" max="100" value="${Math.round(AudioEngine.sfxVol*100)}" ${!AudioEngine.sfxEnabled ? 'disabled' : ''} style="width:100%;${!AudioEngine.sfxEnabled ? 'opacity:0.45;' : ''}">
         </div>
       </div>
 
@@ -9522,13 +9577,35 @@
       ` : ''}
     `;
 
-    document.getElementById('vol-bgm').addEventListener('input', e => {
+    const volBgmEl = document.getElementById('vol-bgm');
+    const volSfxEl = document.getElementById('vol-sfx');
+    const chkBgmMute = document.getElementById('chk-bgm-mute');
+    const chkSfxMute = document.getElementById('chk-sfx-mute');
+
+    if (chkBgmMute) chkBgmMute.addEventListener('change', e => {
+      const muted = !!e.target.checked;
+      AudioEngine.setEnabled(!muted, AudioEngine.sfxEnabled);
+      volBgmEl.disabled = muted;
+      volBgmEl.style.opacity = muted ? '0.45' : '1';
+      document.getElementById('vol-bgm-lbl').textContent = muted ? '已關閉' : (volBgmEl.value + '%');
+      if (u) { u.settings.bgmEnabled = !muted; saveState(); }
+    });
+    if (chkSfxMute) chkSfxMute.addEventListener('change', e => {
+      const muted = !!e.target.checked;
+      AudioEngine.setEnabled(AudioEngine.bgmEnabled, !muted);
+      volSfxEl.disabled = muted;
+      volSfxEl.style.opacity = muted ? '0.45' : '1';
+      document.getElementById('vol-sfx-lbl').textContent = muted ? '已關閉' : (volSfxEl.value + '%');
+      if (u) { u.settings.sfxEnabled = !muted; saveState(); }
+      if (!muted) AudioEngine.sfx('click');
+    });
+    volBgmEl.addEventListener('input', e => {
       const v = Number(e.target.value) / 100;
       AudioEngine.setVolumes(v, AudioEngine.sfxVol);
       document.getElementById('vol-bgm-lbl').textContent = e.target.value + '%';
       if (u) { u.settings.bgmVol = v; saveState(); }
     });
-    document.getElementById('vol-sfx').addEventListener('input', e => {
+    volSfxEl.addEventListener('input', e => {
       const v = Number(e.target.value) / 100;
       AudioEngine.setVolumes(AudioEngine.bgmVol, v);
       document.getElementById('vol-sfx-lbl').textContent = e.target.value + '%';
