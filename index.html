@@ -1942,16 +1942,35 @@
       try { await this.auth.signOut(); } catch (e) {}
     },
 
-    // 免綁信用卡策略：將圖片最佳化壓縮至 256px（約 15~35KB）直接存進 Firestore 文件（免費 1 GiB 可存上萬張圖）
+    // 統一將新上傳圖片最佳化轉為 WebP（保留透明通道，舊資料維持原狀不動）
+    encodeCanvasWebP(cv, quality = 0.86, hasAlpha = false) {
+      try {
+        const w = cv.toDataURL('image/webp', quality);
+        if (w && w.startsWith('data:image/webp')) return w;
+      } catch (e) {}
+      try {
+        return cv.toDataURL(hasAlpha ? 'image/png' : 'image/jpeg', quality);
+      } catch (e) {
+        return '';
+      }
+    },
+
     async uploadImageDataUrl(dataUrl, folder = 'uploads') {
       if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
       return new Promise((resolve) => {
         const img = new Image();
         img.onerror = () => resolve(dataUrl);
         img.onload = () => {
-          const isPng = folder === 'chibi' || folder === 'admin_assets';
-          const isSpotTex = (folder === 'spot_bg' || folder === 'spot_wall' || folder === 'spot_floor');
-          const maxDim = isSpotTex ? 1440 : (folder === 'admin_assets' ? 512 : (folder === 'chibi' ? 512 : 720));
+          const hasAlpha = folder === 'chibi' || folder === 'admin_assets';
+          const isRoomTex = folder === 'room_wall' || folder === 'room_floor';
+          const isSpotTex = folder === 'spot_bg' || folder === 'spot_wall' || folder === 'spot_floor';
+          const maxDim = isSpotTex ? 1440 : (isRoomTex ? 960 : (hasAlpha ? 512 : 720));
+          const sizeLimit = isRoomTex ? 240000 : (isSpotTex ? 520000 : 420000);
+          // 若來源已是符合尺寸與容量上限的 WebP，直接沿用，避免二次壓縮造成畫質損耗
+          if (dataUrl.startsWith('data:image/webp') && img.width <= maxDim && img.height <= maxDim && dataUrl.length <= sizeLimit) {
+            resolve(dataUrl);
+            return;
+          }
           const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
           const w = Math.max(1, Math.round(img.width * scale));
           const h = Math.max(1, Math.round(img.height * scale));
@@ -1962,9 +1981,15 @@
           ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(img, 0, 0, w, h);
           try {
-            let out = isPng ? cv.toDataURL('image/png') : cv.toDataURL('image/jpeg', isSpotTex ? 0.88 : 0.84);
-            if (!isPng && out.length > 620000) out = cv.toDataURL('image/jpeg', 0.76);
-            resolve(out.length < 680000 ? out : dataUrl);
+            const initQ = hasAlpha ? 0.88 : (isSpotTex ? 0.86 : 0.85);
+            let out = this.encodeCanvasWebP(cv, initQ, hasAlpha);
+            if (out && out.length > sizeLimit) {
+              out = this.encodeCanvasWebP(cv, 0.74, hasAlpha);
+            }
+            if (out && out.length > 620000 && !hasAlpha) {
+              out = this.encodeCanvasWebP(cv, 0.62, false);
+            }
+            resolve((out && out.length < 680000) ? out : dataUrl);
           } catch (e) {
             resolve(dataUrl);
           }
@@ -2645,7 +2670,7 @@
             }
             ctx.putImageData(imgData, 0, 0);
           }
-          const du = cv.toDataURL('image/png'); CloudBackend.uploadImageDataUrl(du, 'chibi').then(resolve).catch(() => resolve(du));
+          const du = CloudBackend.encodeCanvasWebP(cv, 0.88, true) || cv.toDataURL('image/png'); CloudBackend.uploadImageDataUrl(du, 'chibi').then(resolve).catch(() => resolve(du));
         };
         img.src = rd.result;
       };
@@ -2785,7 +2810,7 @@
           outCtx.drawImage(cv, minX, minY, tw, th, 0, 0, dw, dh);
 
           resolve({
-            dataUrl: outCv.toDataURL('image/png'),
+            dataUrl: CloudBackend.encodeCanvasWebP(outCv, 0.88, true) || outCv.toDataURL('image/png'),
             width: dw,
             height: dh
           });
@@ -3117,6 +3142,12 @@
     for (let i = FURNITURE_DEFS.length - 1; i >= 0; i--) {
       if (FURNITURE_DEFS[i].isCustom) FURNITURE_DEFS.splice(i, 1);
     }
+    for (let i = WALL_STYLES.length - 1; i >= 0; i--) {
+      if (WALL_STYLES[i].isCustom) WALL_STYLES.splice(i, 1);
+    }
+    for (let i = FLOOR_STYLES.length - 1; i >= 0; i--) {
+      if (FLOOR_STYLES[i].isCustom) FLOOR_STYLES.splice(i, 1);
+    }
     ['skinStyle', 'hairStyle', 'backHairStyle', 'topStyle', 'hat', 'accessory'].forEach(k => {
       if (!PART_OPTIONS[k]) return;
       for (let i = PART_OPTIONS[k].length - 1; i >= 0; i--) {
@@ -3167,6 +3198,14 @@
         const ex = PART_OPTIONS.accessory.find(o => o.id === a.id);
         if (ex) ex.name = a.name;
         else PART_OPTIONS.accessory.push({ id: a.id, name: a.name, isCustom: true });
+      } else if (a.category === 'room_wall' && a.imageUrl) {
+        const ex = WALL_STYLES.find(w => w.id === a.id);
+        if (ex) { ex.name = a.name; ex.imageUrl = a.imageUrl; }
+        else WALL_STYLES.push({ id: a.id, name: a.name, pattern: 'custom', imageUrl: a.imageUrl, top: '#E8D8C3', accent: '#D8C5AD', trim: '#F3E8D4', trimLine: 'rgba(136, 98, 68, 0.16)', isCustom: true });
+      } else if (a.category === 'room_floor' && a.imageUrl) {
+        const ex = FLOOR_STYLES.find(f => f.id === a.id);
+        if (ex) { ex.name = a.name; ex.imageUrl = a.imageUrl; }
+        else FLOOR_STYLES.push({ id: a.id, name: a.name, type: 'custom', imageUrl: a.imageUrl, base: '#ECDCBF', shadow: '#DEC9A6', seam: 'rgba(138, 102, 72, 0.14)', isCustom: true });
       }
     });
 
@@ -3407,7 +3446,7 @@
       const srcW = boxW / (baseScale * zoom);
       const srcH = boxH / (baseScale * zoom);
       octx.drawImage(loadedImg, srcX, srcY, srcW, srcH, 0, 0, outW, outH);
-      const dataUrl = outCv.toDataURL('image/jpeg', 0.9);
+      const dataUrl = CloudBackend.encodeCanvasWebP(outCv, 0.88, false) || outCv.toDataURL('image/jpeg', 0.88);
       closeModal();
       AudioEngine.sfx('save');
       CloudBackend.uploadImageDataUrl(dataUrl, 'cropped').then(u => onConfirm(u)).catch(() => onConfirm(dataUrl));
@@ -5474,8 +5513,10 @@
       ctx.restore();
       return true;
     };
-    const customWallImg = (config.customWallUrl && typeof config.customWallUrl === 'string') ? getCachedImage(config.customWallUrl) : null;
-    const customFloorImg = (config.customFloorUrl && typeof config.customFloorUrl === 'string') ? getCachedImage(config.customFloorUrl) : null;
+    const effWallUrl = (config.customWallUrl && typeof config.customWallUrl === 'string') ? config.customWallUrl : (ws && ws.imageUrl ? ws.imageUrl : '');
+    const effFloorUrl = (config.customFloorUrl && typeof config.customFloorUrl === 'string') ? config.customFloorUrl : (fs && fs.imageUrl ? fs.imageUrl : '');
+    const customWallImg = effWallUrl ? getCachedImage(effWallUrl) : null;
+    const customFloorImg = effFloorUrl ? getCachedImage(effFloorUrl) : null;
     const customBgImg = (!customWallImg && !customFloorImg && config.customBgUrl && typeof config.customBgUrl === 'string')
       ? getCachedImage(config.customBgUrl) : null;
 
@@ -8435,22 +8476,24 @@
               <button class="furn-item-card dec-wall ${(room.wallStyle||'wood')===w.id?'active':''}" data-w="${w.id}">
                 ${(room.wallStyle||'wood')===w.id ? '<span class="check-dot">✓</span>' : ''}
                 <div style="width:68px;height:48px;border-radius:6px;background:${w.top};border-top:4px solid rgba(92,58,38,0.14);border-bottom:7px solid ${w.trim};position:relative;overflow:hidden;">
+                  ${w.imageUrl ? `<img src="${w.imageUrl}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;">` : ''}
                   ${w.pattern==='bricks' ? `<span style="position:absolute;left:8px;top:10px;width:18px;height:7px;background:${w.accent};opacity:0.65;"></span><span style="position:absolute;right:9px;bottom:8px;width:22px;height:7px;background:${w.accent};opacity:0.65;"></span>` : ''}
                   ${w.pattern==='dots' ? `<span style="position:absolute;left:14px;top:12px;width:5px;height:5px;border-radius:50%;background:${w.accent};opacity:0.45;"></span><span style="position:absolute;left:36px;top:22px;width:5px;height:5px;border-radius:50%;background:${w.accent};opacity:0.45;"></span><span style="position:absolute;right:12px;top:10px;width:5px;height:5px;border-radius:50%;background:${w.accent};opacity:0.45;"></span>` : ''}
                   ${w.pattern==='diamonds' ? `<span style="position:absolute;left:16px;top:12px;width:8px;height:8px;background:rgba(255,255,255,0.45);transform:rotate(45deg);"></span><span style="position:absolute;right:16px;bottom:10px;width:8px;height:8px;background:${w.accent};opacity:0.55;transform:rotate(45deg);"></span>` : ''}
                   ${w.pattern==='bubbles' ? `<span style="position:absolute;left:12px;top:10px;width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,0.45);"></span><span style="position:absolute;right:14px;bottom:8px;width:11px;height:11px;border-radius:50%;border:1.5px solid rgba(255,255,255,0.65);"></span>` : ''}
                 </div>
-                <span class="lbl">${w.name}</span>
+                <span class="lbl">${esc(w.name)}</span>
               </button>
             `).join('') : ''}
             ${decFurnCat === 'floor' ? FLOOR_STYLES.map(fl => `
               <button class="furn-item-card dec-floor ${(room.floorStyle||'light_wood')===fl.id?'active':''}" data-fl="${fl.id}">
                 ${(room.floorStyle||'light_wood')===fl.id ? '<span class="check-dot">✓</span>' : ''}
                 <div style="width:68px;height:48px;border-radius:6px;background:${fl.base};border-top:7px solid ${fl.shadow};position:relative;overflow:hidden;">
+                  ${fl.imageUrl ? `<img src="${fl.imageUrl}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;">` : ''}
                   ${fl.type==='wood' ? `<span style="position:absolute;left:0;right:0;top:18px;height:1.5px;background:${fl.seam};"></span><span style="position:absolute;left:28px;top:0;height:18px;width:1.5px;background:${fl.seam};"></span>` : ''}
                   ${fl.type==='tile' ? `<span style="position:absolute;left:0;right:0;top:20px;height:1.5px;background:${fl.seam};"></span><span style="position:absolute;left:34px;top:0;bottom:0;width:1.5px;background:${fl.seam};"></span>` : ''}
                 </div>
-                <span class="lbl">${fl.name}</span>
+                <span class="lbl">${esc(fl.name)}</span>
               </button>
             `).join('') : ''}
             ${FURN_CAT_IDS.includes(decFurnCat) ? (
@@ -10195,13 +10238,16 @@
       hair: '內建前髮（舊）',
       outfit: '內建服裝',
       hat: '內建帽子',
-      accessory: '內建飾品'
+      accessory: '內建飾品',
+      room_wall: '房間壁紙',
+      room_floor: '房間地板'
     };
+    const ROOM_TEX_CATS = ['room_wall', 'room_floor'];
     const normalizeAssetCat = (cat) => {
       if (cat === 'hair') return 'hair_front';
       return normalizeFurnCategory(cat);
     };
-    const allAllowedCats = [...ALL_FURN_CAT_IDS, 'skin', 'hair_front', 'hair_back', 'hair', 'outfit', 'hat', 'accessory'];
+    const allAllowedCats = [...ALL_FURN_CAT_IDS, 'room_wall', 'room_floor', 'skin', 'hair_front', 'hair_back', 'hair', 'outfit', 'hat', 'accessory'];
     const editingAsset = admEditingId ? state.customAssets.find(a => a.id === admEditingId && a.category !== 'palette') : null;
     if (!editingAsset) admEditingId = null;
 
@@ -10215,6 +10261,7 @@
       ? admStaged.cat
       : (editingAsset ? normalizeAssetCat(editingAsset.category) : (admLastCat || 'window_lamp'));
     const isInitFurn = FURN_CAT_IDS.includes(initCat);
+    const isInitRoomTex = ROOM_TEX_CATS.includes(initCat);
     const isInitSwatchCat = (initCat === 'skin' || initCat === 'hair_front' || initCat === 'hair_back');
     const initH = (admStaged && Number(admStaged.height))
       ? Number(admStaged.height)
@@ -10234,7 +10281,7 @@
     body.innerHTML = `
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
         <div class="row-between">
-          <strong style="font-size:15px;">🎨 線上物件管理（家具／皮膚／前髮／後髮／服裝／帽子／飾品）</strong>
+          <strong style="font-size:15px;">🎨 線上物件管理（家具／壁紙／地板／角色素材）</strong>
           <span class="pill sage">${CloudBackend.enabled ? '☁️ 同步至 Firebase' : '🧪 本機預覽'}</span>
         </div>
 
@@ -10273,6 +10320,10 @@
 
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           <select id="adm-as-cat" class="field-select" style="font-size:12px;">
+            <optgroup label="房間背景（壁紙／地板）">
+              <option value="room_wall" ${initCat==='room_wall'?'selected':''}>🧱 房間壁紙（建議 720×276 比例）</option>
+              <option value="room_floor" ${initCat==='room_floor'?'selected':''}>🪵 房間地板（建議 720×84 比例）</option>
+            </optgroup>
             <optgroup label="房間家具（等比最大 512×512・不限正方形）">
               ${FURN_CATEGORIES.map(fc => `<option value="${fc.id}" ${initCat===fc.id?'selected':''}>${fc.icon} 家具・${fc.name}</option>`).join('')}
             </optgroup>
@@ -10291,12 +10342,12 @@
         <!-- Step 1: 先上傳 PNG 圖片 -->
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <button id="adm-as-pick" class="${hasPreviewImg ? 'btn-soft' : 'btn-primary'}" style="flex:1;padding:8px 12px;font-size:12px;">
-            ${hasPreviewImg ? '🖼️ 更換圖片 PNG' : (isInitFurn ? '📤 1. 先上傳 PNG 圖片預覽（最大 512×512）' : '📤 1. 先上傳 512×512 PNG 圖片預覽')}
+            ${hasPreviewImg ? (isInitRoomTex ? '🖼️ 更換圖片' : '🖼️ 更換圖片 PNG') : (isInitRoomTex ? '📤 1. 先上傳壁紙／地板圖片預覽' : (isInitFurn ? '📤 1. 先上傳 PNG 圖片預覽（最大 512×512）' : '📤 1. 先上傳 512×512 PNG 圖片預覽'))}
           </button>
           <input id="adm-as-file" type="file" accept="image/png,image/jpeg,image/webp" style="display:none;">
         </div>
 
-        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+        <label id="adm-rmbg-row" style="display:${isInitRoomTex?'none':'flex'};align-items:center;gap:6px;font-size:12px;cursor:pointer;">
           <input id="adm-as-rmbg" type="checkbox">
           <span>上傳時自動去純白底（家具同步緊貼裁切透明邊界、保留原始長寬比）</span>
         </label>
@@ -10328,6 +10379,8 @@
           </div>
           <div class="tabs-row" style="flex-wrap:wrap;gap:5px;">
             <button class="tab-btn adm-flt ${admAssetFilter==='all'?'active':''}" data-f="all" style="font-size:11px;padding:4px 9px;">全部</button>
+            <button class="tab-btn adm-flt ${admAssetFilter==='room_wall'?'active':''}" data-f="room_wall" style="font-size:11px;padding:4px 9px;">壁紙</button>
+            <button class="tab-btn adm-flt ${admAssetFilter==='room_floor'?'active':''}" data-f="room_floor" style="font-size:11px;padding:4px 9px;">地板</button>
             ${FURN_CATEGORIES.map(fc => `<button class="tab-btn adm-flt ${admAssetFilter===fc.id?'active':''}" data-f="${fc.id}" style="font-size:11px;padding:4px 9px;">${fc.name}</button>`).join('')}
             <button class="tab-btn adm-flt ${admAssetFilter==='skin'?'active':''}" data-f="skin" style="font-size:11px;padding:4px 9px;">皮膚</button>
             <button class="tab-btn adm-flt ${admAssetFilter==='hair_front'?'active':''}" data-f="hair_front" style="font-size:11px;padding:4px 9px;">前髮</button>
@@ -10347,7 +10400,7 @@
                 return `
                   <div style="background:${isSel?'#E9F2E9':'#F8F0E5'};border:${isSel?'1.5px solid var(--sage)':'1.5px solid transparent'};padding:8px;border-radius:12px;display:flex;flex-direction:column;justify-content:space-between;gap:7px;">
                     <div class="adm-edit-as" data-aid="${esc(a.id)}" style="display:flex;align-items:center;gap:8px;cursor:pointer;min-width:0;">
-                      <img src="${a.imageUrl}" style="width:42px;height:42px;object-fit:contain;background:#FFFBF4;border-radius:8px;flex-shrink:0;">
+                      <img src="${a.imageUrl}" style="width:42px;height:42px;object-fit:${ROOM_TEX_CATS.includes(normCat)?'cover':'contain'};background:#FFFBF4;border-radius:8px;flex-shrink:0;">
                       <div style="font-size:12px;min-width:0;flex:1;">
                         <div style="font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(a.name)}">${esc(a.name)}</div>
                         <div class="muted" style="font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${catLabels[normCat] || a.category}${hTxt}</div>
@@ -10666,14 +10719,31 @@
 
       const curCat = document.getElementById('adm-as-cat').value;
       const isFurn = FURN_CAT_IDS.includes(curCat);
+      const isRoomTex = ROOM_TEX_CATS.includes(curCat);
       const curH = Number(document.getElementById('adm-as-height').value) || 112;
       const dimLbl = document.getElementById('adm-prev-dim');
       const previewUrl = getActivePreviewImgUrl();
 
+      if (isRoomTex && previewUrl) {
+        const im = getCachedImage(previewUrl);
+        if (im && im.complete && im.naturalWidth > 0) {
+          const rx = 0, ry = curCat === 'room_floor' ? 276 : 0, rw = 720, rh = curCat === 'room_floor' ? 84 : 276;
+          const sc = Math.max(rw / im.naturalWidth, rh / im.naturalHeight);
+          const dw = im.naturalWidth * sc, dh = im.naturalHeight * sc;
+          pctx.save();
+          pctx.beginPath(); pctx.rect(rx, ry, rw, rh); pctx.clip();
+          drawSharpImage(pctx, im, rx + (rw - dw) / 2, ry + (rh - dh) / 2, dw, dh);
+          pctx.restore();
+          if (dimLbl) dimLbl.textContent = `圖檔 ${im.naturalWidth}×${im.naturalHeight}px（${curCat==='room_wall'?'壁紙':'地板'}實景預覽）`;
+        } else if (im) {
+          im.addEventListener('load', drawAdminPreview, { once: true });
+        }
+      }
+
       // 左側：標準身高 Q 版角色（即時套穿正在編輯/暫存的皮膚、前髮、後髮、服裝或帽子）
       const tempPrevId = '__adm_staged_preview__';
       let pushedTemp = false;
-      if (!isFurn && previewUrl) {
+      if (!isFurn && !isRoomTex && previewUrl) {
         state.customAssets.push({
           id: tempPrevId,
           category: curCat,
@@ -10703,7 +10773,7 @@
 
       // 確保所有角色預覽圖（暫存上傳圖、基底皮膚、基底前髮）解碼完成後都會立即重繪，不延遲不漏圖
       const pendingUrls = [EMBEDDED_EXPRESSION_ASSETS.normal];
-      if (!isFurn && previewUrl) pendingUrls.push(previewUrl);
+      if (!isFurn && !isRoomTex && previewUrl) pendingUrls.push(previewUrl);
       if (firstSkin) {
         const sa = getCustomAsset('skin', firstSkin);
         if (sa && sa.imageUrl) pendingUrls.push(sa.imageUrl);
@@ -10752,6 +10822,8 @@
           pctx.restore();
           if (dimLbl) dimLbl.textContent = '尚未上傳圖片（房間 720×360）';
         }
+      } else if (isRoomTex) {
+        if (dimLbl && !previewUrl) dimLbl.textContent = curCat === 'room_wall' ? '房間壁紙建議 720×276 比例' : '房間地板建議 720×84 比例';
       } else {
         if (dimLbl) dimLbl.textContent = (curCat === 'outfit' || curCat === 'hat') ? '512×512 原色對齊角色素體' : '512×512 即時色票預覽';
       }
@@ -10763,14 +10835,17 @@
       const cat = e.target.value;
       admLastCat = cat;
       const isFurn = FURN_CAT_IDS.includes(cat);
+      const isRoomTex = ROOM_TEX_CATS.includes(cat);
       if (admStaged) admStaged.cat = cat;
       document.getElementById('adm-height-row').style.display = isFurn ? 'flex' : 'none';
+      const rmbgRow = document.getElementById('adm-rmbg-row');
+      if (rmbgRow) rmbgRow.style.display = isRoomTex ? 'none' : 'flex';
       const pickBtn = document.getElementById('adm-as-pick');
       if (pickBtn) {
         const hasImg = !!getActivePreviewImgUrl();
         pickBtn.textContent = hasImg
-          ? '🖼️ 更換圖片 PNG'
-          : (isFurn ? '📤 1. 先上傳 PNG 圖片預覽（最大 512×512）' : '📤 1. 先上傳 512×512 PNG 圖片預覽');
+          ? (isRoomTex ? '🖼️ 更換圖片' : '🖼️ 更換圖片 PNG')
+          : (isRoomTex ? '📤 1. 先上傳壁紙／地板圖片預覽' : (isFurn ? '📤 1. 先上傳 PNG 圖片預覽（最大 512×512）' : '📤 1. 先上傳 512×512 PNG 圖片預覽'));
       }
       renderAdminSwatches();
       drawAdminPreview();
@@ -10804,7 +10879,19 @@
       try {
         showToast('正在處理圖片並載入預覽...');
         let dataUrl = '', nw = 512, nh = 512;
-        if (isFurn) {
+        if (ROOM_TEX_CATS.includes(cat)) {
+          const rawDu = await new Promise((resolve, reject) => {
+            const rd = new FileReader();
+            rd.onload = () => resolve(rd.result);
+            rd.onerror = reject;
+            rd.readAsDataURL(f);
+          });
+          dataUrl = await CloudBackend.uploadImageDataUrl(rawDu, cat);
+          const tmpIm = new Image();
+          await new Promise(res => { tmpIm.onload = res; tmpIm.onerror = res; tmpIm.src = dataUrl; });
+          nw = tmpIm.naturalWidth || 960;
+          nh = tmpIm.naturalHeight || (cat === 'room_floor' ? 112 : 368);
+        } else if (isFurn) {
           const res = await processFurnitureImageFile(f, rmBg, 512);
           dataUrl = res.dataUrl;
           nw = res.width;
@@ -10858,7 +10945,7 @@
         try {
           publishBtn.disabled = true;
           showToast('正在寫入物件至雲端...');
-          const finalUrl = await CloudBackend.uploadImageDataUrl(admStaged.imageUrl, 'admin_assets');
+          const finalUrl = await CloudBackend.uploadImageDataUrl(admStaged.imageUrl, ROOM_TEX_CATS.includes(cat) ? cat : 'admin_assets');
           const newObj = { id: customId, category: cat, name, imageUrl: finalUrl, meta: { height }, isActive: true };
           if (CloudBackend.enabled) {
             await CloudBackend.saveCustomAsset(newObj);
@@ -10911,7 +10998,7 @@
           saveMetaBtn.disabled = true;
           showToast('正在儲存修改至雲端...');
           const nextImgUrl = (admStaged && admStaged.imageUrl)
-            ? await CloudBackend.uploadImageDataUrl(admStaged.imageUrl, 'admin_assets')
+            ? await CloudBackend.uploadImageDataUrl(admStaged.imageUrl, ROOM_TEX_CATS.includes(newCat) ? newCat : 'admin_assets')
             : editingAsset.imageUrl;
           const updatedObj = {
             ...editingAsset,
