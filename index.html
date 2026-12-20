@@ -1436,7 +1436,6 @@
             </svg>
             <span>使用 Google 帳號快速登入</span>
           </button>
-          <button id="btn-guest-visit" class="btn-soft">以訪客身分參觀公開小屋（免登入）</button>
         </div>
         </div>
         <div class="muted" style="text-align:center;font-size:11px;">
@@ -1680,7 +1679,7 @@
       const u = cred.user;
       if (u) {
         await this.db.collection('profiles').doc(u.uid).set({
-          id: u.uid, email, nickname,
+          id: u.uid, nickname,
           buildingName: `${nickname}的溫暖小樓`,
           avatarUrl: DEFAULT_AVATARS[0].url,
           role: 'user', isBanned: false,
@@ -1717,7 +1716,6 @@
         const nick = (fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : '') || '新進調查員').trim();
         await ref.set({
           id: fbUser.uid,
-          email: fbUser.email || '',
           nickname: nick,
           buildingName: `${nick}的公寓`,
           avatarUrl: fbUser.photoURL || DEFAULT_AVATARS[0].url,
@@ -1728,6 +1726,13 @@
           updatedAt: Date.now()
         }, { merge: true });
         return true; // isNewUser
+      }
+      // 若舊帳號文件仍殘留公開 email 欄位，登入時自動無痛移除該欄位（完全不影響任何其他紀錄）
+      const d = snap.data() || {};
+      if (Object.prototype.hasOwnProperty.call(d, 'email') && window.firebase && window.firebase.firestore) {
+        try {
+          await ref.update({ email: window.firebase.firestore.FieldValue.delete() });
+        } catch (e) {}
       }
       return false;
     },
@@ -2117,7 +2122,7 @@
           this._fetchCol('spots'),
           this._fetchCol('scenarios'),
           this._fetchCol('sessions'),
-          this._fetchCol('reports')
+          this._fetchCol('reports').catch(() => [])
         ]);
         if (profiles.length) state.users = profiles;
         if (characters.length) {
@@ -2204,7 +2209,7 @@
           this._fetchCol('spots'),
           this._fetchCol('scenarios'),
           this._fetchCol('sessions'),
-          this._fetchCol('reports'),
+          this._fetchCol('reports').catch(() => []),
           this._fetchCustomAssetsSmart(forceAssets)
         ]);
         if (profiles.length) state.users = profiles;
@@ -2267,7 +2272,10 @@
         };
 
         const me = getCurrentUser();
-        if (me) await this.db.collection('profiles').doc(String(me.id)).set(me, { merge: true });
+        if (me) {
+          const { email: _skipEmail, password: _skipPwd, ...safeMe } = me;
+          await this.db.collection('profiles').doc(String(me.id)).set(safeMe, { merge: true });
+        }
 
         // 僅同步「目前登入者自己擁有」的角色卡與房間，絕對不以本機快取覆蓋其他玩家（或另一裝置）的資料
         const myChars = state.characters.filter(c => c.ownerId === state.currentUserId);
@@ -6220,7 +6228,8 @@
 
 
 
-  document.getElementById('btn-guest-visit').addEventListener('click', async () => {
+  const _guestVisitBtn = document.getElementById('btn-guest-visit');
+  if (_guestVisitBtn) _guestVisitBtn.addEventListener('click', async () => {
     AudioEngine.sfx('click');
     state.currentUserId = null;
     state.isGuest = true;
@@ -9835,7 +9844,7 @@
             <input id="set-bname-inp" class="field-input" value="${esc(u.buildingName || `${u.nickname}的小樓`)}" placeholder="設定這棟大樓（主頁）名稱" style="flex:1;padding:7px 10px;">
             <button id="set-bname-save" class="btn-sage" style="padding:7px 12px;font-size:12px;box-shadow:none;">更新大樓名</button>
           </div>
-          <div class="muted">Email：${esc(u.email)}</div>
+          <div class="muted">Email：${esc((CloudBackend.enabled && CloudBackend.auth && CloudBackend.auth.currentUser && CloudBackend.auth.currentUser.email) ? CloudBackend.auth.currentUser.email : (u.email || '已透過雲端帳號驗證'))}</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
             ${isAdmin() ? `<button id="set-open-admin" class="btn-primary" style="padding:7px 12px;font-size:12px;">🛡️ 開啟管理員後台</button>` : ''}
             <button id="set-logout" class="btn-soft" style="padding:7px 12px;font-size:12px;">登出</button>
@@ -10568,7 +10577,10 @@
       </div>
 
       <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-        <strong style="font-size:14px;">帳號封鎖管理</strong>
+        <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+          <strong style="font-size:14px;">帳號封鎖管理</strong>
+          ${CloudBackend.enabled ? '<button id="adm-scrub-emails" type="button" class="btn-soft" style="padding:5px 10px;font-size:11.5px;">🔒 清理舊版公開 Email 欄位</button>' : ''}
+        </div>
         ${state.users.filter(u => u.role !== 'admin').map(u => `
           <div class="row-between" style="background:#F8F0E5;border-radius:12px;padding:8px 10px;">
             <span><strong>${esc(u.nickname)}</strong> ${u.isBanned ? '<span class="pill rose">已封鎖</span>' : ''}</span>
@@ -11290,6 +11302,35 @@
       openAdminScreen();
     }));
 
+    const scrubEmailBtn = document.getElementById('adm-scrub-emails');
+    if (scrubEmailBtn) {
+      scrubEmailBtn.addEventListener('click', async () => {
+        if (!CloudBackend.enabled || !CloudBackend.db || !window.firebase || !window.firebase.firestore) return;
+        scrubEmailBtn.disabled = true;
+        scrubEmailBtn.textContent = '清理中…';
+        try {
+          const snap = await CloudBackend.db.collection('profiles').get();
+          let cleaned = 0;
+          const delVal = window.firebase.firestore.FieldValue.delete();
+          for (const doc of snap.docs) {
+            const data = doc.data() || {};
+            if (Object.prototype.hasOwnProperty.call(data, 'email')) {
+              await doc.ref.update({ email: delVal });
+              cleaned++;
+            }
+          }
+          state.users.forEach(u => { delete u.email; });
+          AudioEngine.sfx('save');
+          showToast(cleaned > 0 ? `✓ 已從 ${cleaned} 筆舊帳號移除公開 Email 欄位（其餘資料完全不變）` : '✓ 所有帳號皆已無公開 Email 欄位！');
+        } catch (e) {
+          console.warn('[adm-scrub-emails]', e);
+          showToast('⚠️ 清理失敗，請先確認 Firebase 規則已允許管理員更新 profiles');
+        } finally {
+          scrubEmailBtn.disabled = false;
+          scrubEmailBtn.textContent = '🔒 清理舊版公開 Email 欄位';
+        }
+      });
+    }
     body.querySelectorAll('.adm-ban').forEach(b => b.addEventListener('click', async () => {
       const u = getUser(b.dataset.uid);
       if (!u) return;
